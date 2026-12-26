@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "controller_only": true,
+  "description": "Default pluggable discovery lane registry for echo-dag. Override with ECHO_DAG_LANES_PATH or --lanes-path without modifying engine code.",
+  "lanes": [
+    {
+      "lane_id": "lane-01-git-repos",
+      "name": "Local Git Repositories & Forensics",
+      "category": "internal",
+      "trust_tier": "owner_grounded",
+      "requires_quarantine": true,
+      "pin_strategy": "git_commit_sha_and_path",
+      "adapter": "repo-tour",
+      "default_weight": 1.0,
+      "notes": "Guided tours of local Git repositories, pull requests, commit diffs, scripts, and post-mortems."
+    },
+    {
+      "lane_id": "lane-02-local-stack",
+      "name": "Local Agent Stack",
+      "category": "internal",
+      "trust_tier": "local_installed",
+      "requires_quarantine": true,
+      "pin_strategy": "file_sha256_and_lockfile",
+      "adapter": "local-skills",
+      "default_weight": 1.0,
+      "notes": "Symlink-aware audit of locally installed skills, lockfiles, plugins, hooks, and tool configurations."
+    },
+    {
+      "lane_id": "lane-03-research-queues",
+      "name": "Curated Research Queues & Bookmarks",
+      "category": "curated_external",
+      "trust_tier": "untrusted_external",
+      "requires_quarantine": true,
+      "pin_strategy": "canonical_url_and_capture_sha256",
+      "adapter": "bookmarks",
+      "default_weight": 1.0,
+      "notes": "Deterministic intake of reading-list exports, bookmark collections, and saved technical notes."
+    },
+    {
+      "lane_id": "lane-04-community-pulse",
+      "name": "Community & Public Engineering Pulse",
+      "category": "external",
+      "trust_tier": "untrusted_external",
+      "requires_quarantine": true,
+      "pin_strategy": "canonical_url_and_retrieved_at",
+      "adapter": "capture",
+      "default_weight": 1.0,
+      "notes": "Read-only captures of public engineering discussions, issue trackers, forums, and release digests."
+    },
+    {
+      "lane_id": "lane-05-registries",
+      "name": "Skill, Package & Tool Registries",
+      "category": "external",
+      "trust_tier": "untrusted_external",
+      "requires_quarantine": true,
+      "pin_strategy": "git_commit_sha_and_license",
+      "adapter": "capture",
+      "default_weight": 1.0,
+      "notes": "Discovery-only mining of Git repositories, gists, curated awesome-lists, and package or MCP registries."
+    },
+    {
+      "lane_id": "lane-06-technical-media",
+      "name": "Deep Technical Media & Specifications",
+      "category": "external",
+      "trust_tier": "untrusted_external",
+      "requires_quarantine": true,
+      "pin_strategy": "canonical_url_and_excerpt_sha256",
+      "adapter": "capture",
+      "default_weight": 1.0,
+      "notes": "Engineering blogs, academic papers, RFCs, protocol specifications, SDK changelogs, and talk transcripts."
+    },
+    {
+      "lane_id": "lane-07-live-teardowns",
+      "name": "Public Product & Documentation Teardowns",
+      "category": "external",
+      "trust_tier": "untrusted_external",
+      "requires_quarantine": true,
+      "pin_strategy": "canonical_url_and_retrieved_at",
+      "adapter": "capture",
+      "default_weight": 1.0,
+      "notes": "Read-only structural analysis of public documentation, APIs, dashboards, and web architectures."
+    },
+    {
+      "lane_id": "lane-08-security-audits",
+      "name": "Security & Formal-Methods Corpus",
+      "category": "external",
+      "trust_tier": "untrusted_external",
+      "requires_quarantine": true,
+      "pin_strategy": "report_uri_and_commit_sha",
+      "adapter": "capture",
+      "default_weight": 1.0,
+      "notes": "Public security audit reports, invariant and fuzzing playbooks, threat models, and pre-flight guardrail designs."
+    },
+    {
+      "lane_id": "lane-09-ops-telemetry",
+      "name": "Operational Telemetry & Verification Receipts",
+      "category": "internal",
+      "trust_tier": "owner_grounded",
+      "requires_quarantine": true,
+      "pin_strategy": "report_sha256_and_timestamp",
+      "adapter": "capture",
+      "default_weight": 1.0,
+      "notes": "Build failures, latency profiles, benchmark regressions, and verification receipts converted into modality weights."
+    },
+    {
+      "lane_id": "lane-10-cross-domain",
+      "name": "Cross-Domain Intellectual Disciplines",
+      "category": "external",
+      "trust_tier": "untrusted_external",
+      "requires_quarantine": true,
+      "pin_strategy": "citation_uri_and_excerpt_sha256",
+      "adapter": "capture",
+      "default_weight": 1.0,
+      "notes": "Non-software disciplines such as auction theory, forensic accounting, red-teaming, systems safety, and behavioral UX."
+    }
+  ]
+}

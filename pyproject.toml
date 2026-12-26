@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "echo-dag"
+version = "0.1.0"
+description = "Content-addressed 4-layer Merkle DAG, static prompt-injection quarantine, and submodular skill fusion for AI coding agents (zero-dependency Python stdlib)."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+authors = [
+  { name = "Meltonia LLC" },
+]
+keywords = [
+  "ai-agents",
+  "merkle-dag",
+  "prompt-injection",
+  "quarantine",
+  "skill-fusion",
+  "submodular-optimization",
+  "zero-dependencies",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+[project.urls]
+Homepage = "https://github.com/meltoniallc/echo-dag"
+Repository = "https://github.com/meltoniallc/echo-dag"
+Issues = "https://github.com/meltoniallc/echo-dag/issues"
+Documentation = "https://github.com/meltoniallc/echo-dag/blob/main/docs/architecture.md"
+
+[project.scripts]
+echo-dag = "echo_dag.dag:main"
+echo-quarantine = "echo_dag.quarantine:main"
+echo-fusion = "echo_dag.fusion:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+echo_dag = ["data/*.json"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP"]
+ignore = ["E501"]
