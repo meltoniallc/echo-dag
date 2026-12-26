@@ -635,9 +635,10 @@ class TestEchoFusion(unittest.TestCase):
                 target_skills_dir=target_dir,
             )
             self.assertEqual(promoted["status"], "PROMOTED")
-            self.assertEqual(stat.S_IMODE((ledger.state_dir / "events.jsonl").stat().st_mode), 0o600)
             promo_log = ledger.state_dir / "promotions.jsonl"
-            self.assertEqual(stat.S_IMODE(promo_log.stat().st_mode), 0o600)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE((ledger.state_dir / "events.jsonl").stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(promo_log.stat().st_mode), 0o600)
 
             promo_log.unlink()
             os.symlink(precious, promo_log)
