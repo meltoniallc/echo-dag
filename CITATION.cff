@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use echo-dag in your work, please cite it using the metadata from this file."
+type: software
+title: "echo-dag"
+abstract: "Content-addressed 4-layer Merkle DAG, static prompt-injection quarantine, and submodular skill fusion for AI coding agents built with pure Python 3.10+ standard library."
+version: "0.1.0"
+date-released: "2026-12-29"
+authors:
+  - name: "Meltonia LLC"
+license: MIT
+repository-code: "https://github.com/meltoniallc/echo-dag"
+url: "https://www.meltonia.com"
+keywords:
+  - ai-agents
+  - merkle-dag
+  - prompt-injection
+  - quarantine
+  - skill-fusion
+  - submodular-optimization
+  - zero-dependencies
