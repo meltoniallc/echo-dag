@@ -38,6 +38,13 @@ LAYER_RANK: dict[str, int] = {
 MODALITY_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad]")
 FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*(?:\n|$)", re.DOTALL)
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^[>|](?:[+-]?\d*|\d*[+-]?)$")
+_INVISIBLE_EXTRA_CHARS = frozenset({"\u034f", "\u115f", "\u1160", "\u17b4", "\u17b5", "\u3164", "\uffa0"})
+
+ALLOWED_NODE_KEYS = frozenset(
+    {"schema_version", "hash", "layer", "parents", "supersedes_root", "payload", "recorded_at"}
+)
+REQUIRED_NODE_KEYS = frozenset({"hash", "layer", "parents", "payload"})
 
 NODE_DOMAIN_PREFIX = b"echo:node:v1\x00"
 FUSION_DOMAIN_PREFIX = b"echo:fusion:v1\x00"
@@ -57,6 +64,18 @@ class EchoDagError(ValueError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise EchoDagError("NON_FINITE_NUMBER", f"Non-finite JSON constant is prohibited: {value}")
+
+
+def _json_dumps_strict(obj: Any, **kwargs: Any) -> str:
+    kwargs["allow_nan"] = False
+    try:
+        return json.dumps(obj, **kwargs)
+    except ValueError as exc:
+        raise EchoDagError("NON_FINITE_NUMBER", f"Non-finite number cannot be serialized: {exc}") from exc
 
 
 def utc_now() -> str:
@@ -86,8 +105,25 @@ def validate_modality(modality: str) -> str:
     return modality
 
 
+def _is_invisible_char(ch: str) -> bool:
+    cp = ord(ch)
+    if cp < 0x80:
+        return False
+    if ch in _INVISIBLE_EXTRA_CHARS:
+        return True
+    if 0xFE00 <= cp <= 0xFE0F or 0xE0100 <= cp <= 0xE01EF:
+        return True
+    return unicodedata.category(ch) == "Cf"
+
+
 def strip_invisible(text: str) -> str:
-    return ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", text))
+    """Apply NFKC and strip all Unicode Cf chars, variation selectors, and invisible fillers."""
+    if text.isascii():
+        return text
+    norm = unicodedata.normalize("NFKC", text)
+    if norm.isascii():
+        return norm
+    return "".join(ch for ch in norm if not _is_invisible_char(ch))
 
 
 def canonical_text(text: str) -> str:
@@ -99,8 +135,8 @@ def canonical_text(text: str) -> str:
 
 
 def canonical_json(obj: Any) -> bytes:
-    """Deterministic UTF-8 JSON byte representation (RFC 8785-style sorted keys, compact)."""
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    """Deterministic UTF-8 JSON byte representation (RFC 8785-style sorted keys, compact, strict finite)."""
+    return _json_dumps_strict(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
 def sha256_hex(data: bytes) -> str:
@@ -115,6 +151,14 @@ def hash_file(path: Path) -> str:
     return sha256_hex(path.read_bytes())
 
 
+def _validate_merkle_token(value: Any, *, field_name: str, code: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise EchoDagError(code, f"{field_name} must be a non-empty string.")
+    if "," in value or "\x00" in value:
+        raise EchoDagError(code, f"{field_name} must not contain ',' or NUL bytes.")
+    return value
+
+
 def hash_node(
     layer: str,
     payload: dict[str, Any],
@@ -124,8 +168,17 @@ def hash_node(
     """Domain-separated SHA-256 content digest for a Merkle DAG node."""
     if layer not in LAYER_RANK:
         raise EchoDagError("INVALID_LAYER", f"Unknown DAG layer: {layer}")
-    sorted_parents = sorted(set(parents))
-    sup_str = supersedes_root or ""
+    validated_parents = [
+        _validate_merkle_token(p, field_name="parent hash", code="INVALID_PARENT")
+        for p in parents
+    ]
+    sorted_parents = sorted(set(validated_parents))
+    if supersedes_root is not None:
+        sup_str = _validate_merkle_token(
+            supersedes_root, field_name="supersedes_root", code="INVALID_SUPERSESSION"
+        )
+    else:
+        sup_str = ""
     blob = (
         NODE_DOMAIN_PREFIX
         + layer.encode("utf-8")
@@ -149,12 +202,18 @@ def hash_composite_root(
 ) -> str:
     """Domain-separated Merkle root committing to modality, pass, choreography, critique, L2 leaves, and bundle files."""
     validate_modality(modality)
-    sorted_leaves = sorted(set(l2_hashes))
+    if isinstance(pass_index, bool) or not isinstance(pass_index, int):
+        raise EchoDagError("INVALID_PASS_INDEX", "pass_index must be an integer.")
+    validated_leaves = [
+        _validate_merkle_token(h, field_name="L2 leaf hash", code="INVALID_LEAF")
+        for h in l2_hashes
+    ]
+    sorted_leaves = sorted(set(validated_leaves))
     blob = (
         FUSION_DOMAIN_PREFIX
         + modality.encode("utf-8")
         + b"\x00"
-        + str(int(pass_index)).encode("utf-8")
+        + str(pass_index).encode("utf-8")
         + b"\x00"
         + canonical_json(choreography)
         + b"\x00"
@@ -169,22 +228,50 @@ def hash_composite_root(
 
 def load_lanes(lanes_path: Path | None = None) -> dict[str, dict[str, Any]]:
     path = lanes_path or default_lanes_path()
+    if lanes_path is not None:
+        safe_path(path)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = -1
     try:
-        st = path.stat()
-    except OSError as exc:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
+            raise EchoDagError("UNSAFE_PATH", f"Lane registry must be a regular file: {path}")
+        if st.st_size > MAX_EXEMPLAR_BYTES:
+            raise EchoDagError("FILE_TOO_LARGE", f"Lane registry exceeds {MAX_EXEMPLAR_BYTES} byte limit: {path}")
+        stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        cached = _LANES_CACHE.get(path)
+        if cached is not None and cached[0] == stat_key:
+            return cached[1]
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read(MAX_EXEMPLAR_BYTES + 1)
+    except FileNotFoundError as exc:
         raise EchoDagError("MISSING_LANE_REGISTRY", f"Lane registry not found: {path}") from exc
-    if not path.is_file():
-        raise EchoDagError("MISSING_LANE_REGISTRY", f"Lane registry not found: {path}")
-    stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
-    cached = _LANES_CACHE.get(path)
-    if cached is not None and cached[0] == stat_key:
-        return cached[1]
-    data = json.loads(path.read_text(encoding="utf-8"))
+    except EchoDagError:
+        raise
+    except OSError as exc:
+        raise EchoDagError("MISSING_LANE_REGISTRY", f"Lane registry unreadable: {path}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw_bytes) > MAX_EXEMPLAR_BYTES:
+        raise EchoDagError("FILE_TOO_LARGE", f"Lane registry exceeds {MAX_EXEMPLAR_BYTES} byte limit: {path}")
+    data = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+    if not isinstance(data, dict):
+        raise EchoDagError("INVALID_LANE_REGISTRY", "Lane registry root must be a JSON object.")
     lanes = data.get("lanes")
     if not isinstance(lanes, list) or not lanes:
         raise EchoDagError("INVALID_LANE_REGISTRY", "Lane registry must define a non-empty 'lanes' list.")
     by_id: dict[str, dict[str, Any]] = {}
     for entry in lanes:
+        if not isinstance(entry, dict):
+            raise EchoDagError("INVALID_LANE_ENTRY", "Every lane entry must be an object.")
         lane_id = entry.get("lane_id")
         if not isinstance(lane_id, str) or not lane_id:
             raise EchoDagError("INVALID_LANE_ENTRY", "Every lane entry requires a non-empty lane_id.")
@@ -195,40 +282,60 @@ def load_lanes(lanes_path: Path | None = None) -> dict[str, dict[str, Any]]:
     return by_id
 
 
+def _unquote_yaml_scalar(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        return value[1:-1]
+    return value
+
+
 def parse_top_level_frontmatter(text: str) -> dict[str, str]:
-    """Parse top-level YAML frontmatter keys cleanly, supporting > / | multiline scalars and ignoring nested keys."""
+    """Parse top-level YAML frontmatter keys cleanly, supporting block & plain/quoted multiline scalars while ignoring nested blocks."""
     m = FRONTMATTER_RE.match(text.replace("\r\n", "\n"))
     if not m:
         return {}
     out: dict[str, str] = {}
     current_key: str | None = None
     multiline_scalar = False
+    is_block_scalar = False
+
+    def _finalize_current() -> None:
+        nonlocal current_key, multiline_scalar, is_block_scalar
+        if current_key is not None and not is_block_scalar:
+            out[current_key] = _unquote_yaml_scalar(out[current_key].strip())
+        current_key = None
+        multiline_scalar = False
+        is_block_scalar = False
+
     for line in m.group(1).splitlines():
         if not line.strip():
             continue
         if not line[0].isspace():
+            _finalize_current()
+            if line.startswith("#"):
+                continue
             if ":" in line:
                 key, val = line.split(":", 1)
                 key = key.strip()
                 val = val.strip()
-                if val in {">", ">-", "|", "|-"}:
+                if _YAML_BLOCK_SCALAR_RE.fullmatch(val):
                     out[key] = ""
                     current_key = key
                     multiline_scalar = True
+                    is_block_scalar = True
                 elif val == "":
                     # Nested map/list block (e.g. metadata:) — ignore its indented children
                     current_key = None
                     multiline_scalar = False
+                    is_block_scalar = False
                 else:
-                    out[key] = val.strip('"').strip("'")
+                    out[key] = val
                     current_key = key
-                    multiline_scalar = False
-            else:
-                current_key = None
-                multiline_scalar = False
+                    multiline_scalar = True
+                    is_block_scalar = False
         elif current_key is not None and multiline_scalar:
             part = line.strip()
             out[current_key] = f"{out[current_key]} {part}".strip()
+    _finalize_current()
     return out
 
 
@@ -326,6 +433,7 @@ def state_lock(state_dir: Path) -> Iterator[None]:
     lock_path = safe_path(verified_dir / ".echo.lock")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | nofollow, 0o600)
+    _chmod_private(lock_path, 0o600)
     try:
         if fcntl is not None:
             fcntl.flock(fd, fcntl.LOCK_EX)
@@ -344,9 +452,9 @@ def _append_jsonl_unlocked(path: Path, record: dict[str, Any]) -> None:
     verified = safe_path(path)
     verified.parent.mkdir(parents=True, exist_ok=True)
     _chmod_private(verified.parent, 0o700)
+    line = _json_dumps_strict(record, sort_keys=True, ensure_ascii=False) + "\n"
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(verified, os.O_WRONLY | os.O_CREAT | os.O_APPEND | nofollow, 0o600)
-    line = json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n"
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(line)
         fh.flush()
@@ -369,6 +477,8 @@ def _atomic_write_text(path: Path, content: str, *, private: bool = True) -> Non
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
         if private:
             _chmod_private(tmp_path, 0o600)
         tmp_path.replace(verified)
@@ -379,25 +489,9 @@ def _atomic_write_text(path: Path, content: str, *, private: bool = True) -> Non
 
 @contextlib.contextmanager
 def _ledger_file_lock(lock_path: Path) -> Iterator[None]:
-    """Serialize concurrent disk writes to a single Echo state directory on POSIX hosts."""
-    if fcntl is None:
+    """Serialize concurrent disk writes to a single Echo state directory using unified .echo.lock."""
+    with state_lock(lock_path.parent):
         yield
-        return
-    verified = safe_path(lock_path)
-    _assert_writable_state_path(verified)
-    verified.parent.mkdir(parents=True, exist_ok=True)
-    _chmod_private(verified.parent, 0o700)
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(verified, os.O_CREAT | os.O_RDWR | nofollow, 0o600)
-    _chmod_private(verified, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
 
 
 def _validate_parent_layers(
@@ -435,9 +529,13 @@ def _validate_parent_layers(
         else:
             if len(l3_parents) != 1 or l3_parents[0].get("hash") != supersedes_root:
                 raise EchoDagError("INVALID_SUPERSESSION", "supersedes_root must appear in parents as the single L3 parent.")
+            raw_prev = l3_parents[0].get("payload", {}).get("pass_index", 0)
+            raw_curr = payload.get("pass_index", 0)
+            if isinstance(raw_prev, bool) or isinstance(raw_curr, bool):
+                raise EchoDagError("INVALID_PASS_INDEX", "pass_index must be an integer, not bool.")
             try:
-                prev_pass = int(l3_parents[0].get("payload", {}).get("pass_index", 0))
-                curr_pass = int(payload.get("pass_index", 0))
+                prev_pass = int(raw_prev)
+                curr_pass = int(raw_curr)
             except (TypeError, ValueError) as exc:
                 raise EchoDagError("INVALID_PASS_INDEX", "pass_index must be an integer.") from exc
             if curr_pass <= prev_pass:
@@ -489,28 +587,46 @@ class EchoLedger:
         self._acyclic_verified_key = None
 
     def _load_events(self) -> dict[str, dict[str, Any]]:
-        safe_path(self.events_path)
+        verified = safe_path(self.events_path)
+        try:
+            info = verified.lstat()
+        except FileNotFoundError:
+            return {}
+        if not stat.S_ISREG(info.st_mode):
+            raise EchoDagError("UNSAFE_PATH", f"Ledger events file must be a regular file: {self.events_path}")
         nodes: dict[str, dict[str, Any]] = {}
-        for line_no, raw in enumerate(self.events_path.read_text(encoding="utf-8").splitlines(), 1):
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                node = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                raise EchoDagError("CORRUPT_LEDGER", f"Invalid JSON at events.jsonl:{line_no}") from exc
-            node_hash = node.get("hash")
-            if not isinstance(node_hash, str) or len(node_hash) != 64:
-                raise EchoDagError("CORRUPT_NODE", f"Invalid node hash at events.jsonl:{line_no}")
-            nodes[node_hash] = node
+        with self.events_path.open("r", encoding="utf-8") as fh:
+            for line_no, raw in enumerate(fh, 1):
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    node = json.loads(raw, parse_constant=_reject_json_constant)
+                except json.JSONDecodeError as exc:
+                    raise EchoDagError("CORRUPT_LEDGER", f"Invalid JSON at events.jsonl:{line_no}") from exc
+                if not isinstance(node, dict):
+                    raise EchoDagError("CORRUPT_NODE", f"Invalid node object at events.jsonl:{line_no}")
+                node_hash = node.get("hash")
+                if not isinstance(node_hash, str) or len(node_hash) != 64:
+                    raise EchoDagError("CORRUPT_NODE", f"Invalid node hash at events.jsonl:{line_no}")
+                nodes[node_hash] = node
         return nodes
 
     def _load_snapshot(self) -> dict[str, dict[str, Any]]:
-        safe_path(self.dag_path)
+        verified = safe_path(self.dag_path)
         try:
-            data = json.loads(self.dag_path.read_text(encoding="utf-8"))
+            info = verified.lstat()
+        except FileNotFoundError:
+            return {}
+        if not stat.S_ISREG(info.st_mode):
+            raise EchoDagError("UNSAFE_PATH", f"Ledger snapshot file must be a regular file: {self.dag_path}")
+        try:
+            with self.dag_path.open("r", encoding="utf-8") as fh:
+                data = json.load(fh, parse_constant=_reject_json_constant)
         except json.JSONDecodeError as exc:
             raise EchoDagError("CORRUPT_SNAPSHOT", "Invalid JSON in dag.json") from exc
+        if not isinstance(data, dict):
+            raise EchoDagError("CORRUPT_SNAPSHOT", "dag.json root must be a JSON object.")
         nodes = data.get("nodes")
         if not isinstance(nodes, dict):
             raise EchoDagError("CORRUPT_SNAPSHOT", "dag.json missing 'nodes' map.")
@@ -535,6 +651,32 @@ class EchoLedger:
         if stat_key is None or self._acyclic_verified_key != stat_key:
             self._acyclic_verified_key = None
         return nodes
+
+    def _iter_nodes_readonly(self, layer: str | None = None) -> Iterator[dict[str, Any]]:
+        """Yield cached node records without deep-copying; callers MUST NOT mutate yielded dicts."""
+        if layer is not None and layer not in LAYER_RANK:
+            raise EchoDagError("INVALID_LAYER", f"Unknown layer filter: {layer}")
+        nodes = self._load_nodes_cached().values()
+        if layer is None:
+            yield from nodes
+        else:
+            for node in nodes:
+                if node.get("layer") == layer:
+                    yield node
+
+    def _get_node_readonly(self, hash_or_prefix: str) -> dict[str, Any]:
+        """Lookup a cached node record without deep-copying; callers MUST NOT mutate the returned dict."""
+        nodes = self._load_nodes_cached()
+        if hash_or_prefix in nodes:
+            return nodes[hash_or_prefix]
+        if len(hash_or_prefix) < 8:
+            raise EchoDagError("AMBIGUOUS_PREFIX", "Hash prefix must be at least 8 hex characters.")
+        matches = [n for h, n in nodes.items() if h.startswith(hash_or_prefix)]
+        if not matches:
+            raise EchoDagError("NODE_NOT_FOUND", f"No DAG node matches hash/prefix: {hash_or_prefix}")
+        if len(matches) > 1:
+            raise EchoDagError("AMBIGUOUS_PREFIX", f"Multiple DAG nodes match prefix: {hash_or_prefix}")
+        return matches[0]
 
     def load_nodes(self) -> dict[str, dict[str, Any]]:
         return copy.deepcopy(self._load_nodes_cached())
@@ -563,7 +705,7 @@ class EchoLedger:
         }
         _atomic_write_text(
             self.dag_path,
-            json.dumps(snapshot, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            _json_dumps_strict(snapshot, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
             private=True,
         )
 
@@ -573,7 +715,7 @@ class EchoLedger:
         pending = list(self._batch_pending_records.values())
         try:
             self.ensure_dirs()
-            with _ledger_file_lock(self.state_dir / ".echo_dag.lock"):
+            with state_lock(self.state_dir):
                 disk_stat = self._current_source_stat()
                 if (
                     self._nodes_cache is not None
@@ -600,7 +742,7 @@ class EchoLedger:
                         self._verify_acyclic_map(disk_nodes)
                 if to_append_recs:
                     self._append_events(
-                        [json.dumps(rec, sort_keys=True, ensure_ascii=False) + "\n" for rec in to_append_recs]
+                        [_json_dumps_strict(rec, sort_keys=True, ensure_ascii=False) + "\n" for rec in to_append_recs]
                     )
                 if to_append_recs or reconciled:
                     self._write_snapshot(disk_nodes)
@@ -641,24 +783,10 @@ class EchoLedger:
                     self._flush_batch()
 
     def get_node(self, hash_or_prefix: str) -> dict[str, Any]:
-        nodes = self._load_nodes_cached()
-        if hash_or_prefix in nodes:
-            return copy.deepcopy(nodes[hash_or_prefix])
-        if len(hash_or_prefix) < 8:
-            raise EchoDagError("AMBIGUOUS_PREFIX", "Hash prefix must be at least 8 hex characters.")
-        matches = [n for h, n in nodes.items() if h.startswith(hash_or_prefix)]
-        if not matches:
-            raise EchoDagError("NODE_NOT_FOUND", f"No DAG node matches hash/prefix: {hash_or_prefix}")
-        if len(matches) > 1:
-            raise EchoDagError("AMBIGUOUS_PREFIX", f"Multiple DAG nodes match prefix: {hash_or_prefix}")
-        return copy.deepcopy(matches[0])
+        return copy.deepcopy(self._get_node_readonly(hash_or_prefix))
 
     def list_nodes(self, layer: str | None = None) -> list[dict[str, Any]]:
-        nodes = list(self._load_nodes_cached().values())
-        if layer is not None:
-            if layer not in LAYER_RANK:
-                raise EchoDagError("INVALID_LAYER", f"Unknown layer filter: {layer}")
-            nodes = [n for n in nodes if n.get("layer") == layer]
+        nodes = list(self._iter_nodes_readonly(layer))
         nodes.sort(key=lambda n: (LAYER_RANK.get(n.get("layer", ""), 99), n.get("hash", "")))
         return [copy.deepcopy(n) for n in nodes]
 
@@ -722,7 +850,7 @@ class EchoLedger:
 
         try:
             self.ensure_dirs()
-            with _ledger_file_lock(self.state_dir / ".echo_dag.lock"):
+            with state_lock(self.state_dir):
                 disk_stat = self._current_source_stat()
                 if disk_stat != self._nodes_cache_key:
                     nodes = self._load_from_disk(disk_stat)
@@ -737,7 +865,7 @@ class EchoLedger:
                     candidate_nodes[node_hash] = record
                     self._verify_acyclic_map(candidate_nodes)
                 nodes[node_hash] = record
-                self._append_events([json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n"])
+                self._append_events([_json_dumps_strict(record, sort_keys=True, ensure_ascii=False) + "\n"])
                 self._write_snapshot(nodes)
                 new_key = self._current_source_stat()
                 self._nodes_cache = nodes
@@ -802,6 +930,34 @@ class EchoLedger:
         else:
             nodes = self.load_nodes()
 
+        for h, node in nodes.items():
+            if not isinstance(node, dict):
+                raise EchoDagError("CORRUPT_NODE", f"Node {h} is not a JSON object.")
+            keys = set(node.keys())
+            if not REQUIRED_NODE_KEYS.issubset(keys) or not keys.issubset(ALLOWED_NODE_KEYS):
+                extra = sorted(keys - ALLOWED_NODE_KEYS)
+                missing = sorted(REQUIRED_NODE_KEYS - keys)
+                raise EchoDagError(
+                    "CORRUPT_NODE",
+                    f"Node {h} violates allowed top-level schema (extra={extra}, missing={missing}).",
+                )
+            if "schema_version" in node and (type(node["schema_version"]) is not int or node["schema_version"] != 1):
+                raise EchoDagError("CORRUPT_NODE", f"Node {h} has invalid schema_version.")
+            if "recorded_at" in node and not isinstance(node["recorded_at"], str):
+                raise EchoDagError("CORRUPT_NODE", f"Node {h} has invalid recorded_at.")
+            if not isinstance(node["payload"], dict):
+                raise EchoDagError("CORRUPT_NODE", f"Node {h} payload must be an object.")
+            parents = node["parents"]
+            if (
+                not isinstance(parents, list)
+                or not all(isinstance(p, str) for p in parents)
+                or parents != sorted(set(parents))
+            ):
+                raise EchoDagError("CORRUPT_NODE", f"Node {h} parents list is not strictly sorted and unique.")
+            sup = node.get("supersedes_root")
+            if sup is not None and not isinstance(sup, str):
+                raise EchoDagError("CORRUPT_NODE", f"Node {h} supersedes_root must be string or null.")
+
         topo_order = self._verify_acyclic_map(nodes)
         counts: dict[str, int] = {k: 0 for k in LAYER_RANK}
         for h in topo_order:
@@ -827,23 +983,46 @@ class EchoLedger:
         }
 
 
-def _read_bounded_regular_file(path: Path) -> str:
+def _read_bounded_regular_file(path: Path, *, max_bytes: int = MAX_EXEMPLAR_BYTES) -> str:
     verified = safe_path(path)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = -1
     try:
-        info = verified.lstat()
+        fd = os.open(verified, flags)
+        st = os.fstat(fd)
+        if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
+            raise EchoDagError("UNSAFE_PATH", f"Symlinked or junction input file prohibited: {path}")
+        if not stat.S_ISREG(st.st_mode):
+            raise EchoDagError("UNSAFE_PATH", f"Non-regular input file prohibited: {path}")
+        if st.st_nlink != 1:
+            raise EchoDagError("UNSAFE_PATH", f"Hard-linked input file prohibited: {path}")
+        if st.st_size > max_bytes:
+            raise EchoDagError("FILE_TOO_LARGE", f"Input file exceeds {max_bytes} byte limit.")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read(max_bytes + 1)
     except FileNotFoundError as exc:
         raise EchoDagError("MISSING_FILE", f"Input file not found: {path}") from exc
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise EchoDagError("UNSAFE_PATH", f"Non-regular or symlinked input file prohibited: {path}")
-    if info.st_size > MAX_EXEMPLAR_BYTES:
-        raise EchoDagError("FILE_TOO_LARGE", f"Input file exceeds {MAX_EXEMPLAR_BYTES} byte limit.")
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(verified, os.O_RDONLY | nofollow)
-    with os.fdopen(fd, "rb") as fh:
-        raw_bytes = fh.read(MAX_EXEMPLAR_BYTES + 1)
-    if len(raw_bytes) > MAX_EXEMPLAR_BYTES:
-        raise EchoDagError("FILE_TOO_LARGE", f"Input file exceeds {MAX_EXEMPLAR_BYTES} byte limit.")
+    except EchoDagError:
+        raise
+    except OSError as exc:
+        raise EchoDagError("UNSAFE_PATH", f"Unsafe or unreadable input file {path}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw_bytes) > max_bytes:
+        raise EchoDagError("FILE_TOO_LARGE", f"Input file exceeds {max_bytes} byte limit.")
     return raw_bytes.decode("utf-8", errors="replace")
+
+
+def _read_bounded_json_file(path: Path, *, max_bytes: int = MAX_EXEMPLAR_BYTES) -> Any:
+    raw = _read_bounded_regular_file(path, max_bytes=max_bytes)
+    return json.loads(raw, parse_constant=_reject_json_constant)
 
 
 def ingest_exemplar(
@@ -915,14 +1094,22 @@ def main(argv: list[str] | None = None) -> int:
     ledger = EchoLedger(args.state_dir)
     try:
         if args.cmd == "stats":
-            nodes = ledger.list_nodes()
-            counts = {k: sum(1 for n in nodes if n["layer"] == k) for k in LAYER_RANK}
-            print(json.dumps({"state_dir": str(ledger.state_dir), "node_count": len(nodes), "layers": counts}, indent=2))
+            counts: dict[str, int] = {k: 0 for k in LAYER_RANK}
+            total = 0
+            for node in ledger._iter_nodes_readonly():
+                layer = node.get("layer")
+                if layer in counts:
+                    counts[layer] += 1
+                total += 1
+            print(json.dumps({"state_dir": str(ledger.state_dir), "node_count": total, "layers": counts}, indent=2))
             return 0
         if args.cmd == "ingest":
             inv_list: list[str] = []
             if args.invariants_json:
-                inv_list = json.loads(args.invariants_json.read_text(encoding="utf-8"))
+                loaded_inv = _read_bounded_json_file(args.invariants_json)
+                if not isinstance(loaded_inv, list):
+                    raise EchoDagError("INVALID_INPUT", "--invariants-json must contain a JSON array.")
+                inv_list = loaded_inv
             node = ingest_exemplar(
                 ledger,
                 lane_id=args.lane,

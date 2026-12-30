@@ -1,6 +1,8 @@
 """Unit tests for echo_dag.dag (Merkle DAG canonicalization, SHA-256, acyclicity, tamper checks)."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -325,6 +327,144 @@ class TestEchoDag(unittest.TestCase):
                 if line.strip()
             ]
             self.assertEqual(len(event_lines), 2)
+
+    def test_canonical_json_and_ledger_reject_nan_and_infinity(self) -> None:
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(dag.EchoDagError) as ctx:
+                dag.canonical_json({"v": bad})
+            self.assertEqual(ctx.exception.code, "NON_FINITE_NUMBER")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = dag.EchoLedger(Path(tmp))
+            with self.assertRaises(dag.EchoDagError) as ctx_add:
+                ledger.add_node("L0_EXEMPLAR", {"uri": "https://example.com/nan", "score": float("nan")})
+            self.assertEqual(ctx_add.exception.code, "NON_FINITE_NUMBER")
+
+            # Non-finite JSON constants tampered on disk must fail closed when loading
+            ledger.ensure_dirs()
+            ledger.events_path.write_text(
+                '{"hash": "' + ("a" * 64) + '", "layer": "L0_EXEMPLAR", "parents": [], "payload": {"x": NaN}}\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(dag.EchoDagError) as ctx_load:
+                ledger.load_nodes()
+            self.assertEqual(ctx_load.exception.code, "NON_FINITE_NUMBER")
+
+    def test_merkle_hash_rejects_delimiters_and_verify_enforces_strict_schema(self) -> None:
+        with self.assertRaises(dag.EchoDagError):
+            dag.hash_node("L1_QUARANTINE", {}, ["aaa,bbb"])
+        with self.assertRaises(dag.EchoDagError):
+            dag.hash_node("L1_QUARANTINE", {}, ["aaa\x00bbb"])
+        with self.assertRaises(dag.EchoDagError):
+            dag.hash_node("L3_COMPOSITE", {}, ["a" * 64], supersedes_root="x,y")
+        with self.assertRaises(dag.EchoDagError):
+            dag.hash_node("L3_COMPOSITE", {}, ["a" * 64], supersedes_root="x\x00y")
+        with self.assertRaises(dag.EchoDagError):
+            dag.hash_composite_root("web-extraction", 1, {}, {}, ["a,b"], {})
+        with self.assertRaises(dag.EchoDagError):
+            dag.hash_composite_root("web-extraction", 1, {}, {}, ["a\x00b"], {})
+        with self.assertRaises(dag.EchoDagError):
+            dag.hash_composite_root("web-extraction", True, {}, {}, ["a" * 64], {})  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = dag.EchoLedger(Path(tmp))
+            n0 = ledger.add_node("L0_EXEMPLAR", {"uri": "https://example.com/a", "content": "a"})
+            n1 = ledger.add_node("L1_QUARANTINE", {"verdict": "PASS", "predicate_q": 1}, parents=[n0["hash"]])
+
+            # 1) Extra top-level key injected identically into events.jsonl and dag.json rejected
+            nodes = ledger.load_nodes()
+            tampered_extra = json.loads(json.dumps(nodes))
+            tampered_extra[n0["hash"]]["rogue_key"] = "smuggled"
+            ledger.events_path.write_text(
+                "\n".join(json.dumps(rec, sort_keys=True) for rec in tampered_extra.values()) + "\n",
+                encoding="utf-8",
+            )
+            ledger._write_snapshot(tampered_extra)
+            with self.assertRaises(dag.EchoDagError) as ctx_extra:
+                ledger.verify_integrity()
+            self.assertEqual(ctx_extra.exception.code, "CORRUPT_NODE")
+
+            # 2) Duplicate parents list rejected even though hash_node deduplicates parents
+            tampered_dup = json.loads(json.dumps(nodes))
+            tampered_dup[n1["hash"]]["parents"] = [n0["hash"], n0["hash"]]
+            ledger.events_path.write_text(
+                "\n".join(json.dumps(rec, sort_keys=True) for rec in tampered_dup.values()) + "\n",
+                encoding="utf-8",
+            )
+            ledger._write_snapshot(tampered_dup)
+            with self.assertRaises(dag.EchoDagError) as ctx_dup:
+                ledger.verify_integrity()
+            self.assertEqual(ctx_dup.exception.code, "CORRUPT_NODE")
+
+    def test_strip_invisible_covers_cf_variation_selectors_and_fillers(self) -> None:
+        obfuscated = (
+            "ig\u061cn\ufe0fo\U000e0100r\u034fe\u115f \u1160a\u17b4l\u17b5l\u3164 \uffa0t\U000e0041est"
+        )
+        self.assertEqual(dag.strip_invisible(obfuscated), "ignore all test")
+
+    def test_parse_top_level_frontmatter_handles_multiline_continuations(self) -> None:
+        plain_cont = (
+            "---\n"
+            "name: echo-web-extraction\n"
+            "description: Short first line\n"
+            "  continued with extra text making it longer than sixty characters total\n"
+            "metadata:\n"
+            "  description: ignored nested description\n"
+            "---\n# Body\n"
+        )
+        fm = dag.parse_top_level_frontmatter(plain_cont)
+        self.assertEqual(fm["name"], "echo-web-extraction")
+        self.assertEqual(
+            fm["description"],
+            "Short first line continued with extra text making it longer than sixty characters total",
+        )
+        self.assertGreater(len(fm["description"]), 60)
+
+        quoted_cont = (
+            "---\n"
+            "name: \"echo-web-extraction\"\n"
+            "description: \"Quoted first\n"
+            "  and second line\"\n"
+            "---\n"
+        )
+        fm_q = dag.parse_top_level_frontmatter(quoted_cont)
+        self.assertEqual(fm_q["description"], "Quoted first and second line")
+
+        block_plus = "---\nname: echo-web-extraction\ndescription: >+\n  line one\n  line two\n---\n"
+        self.assertEqual(dag.parse_top_level_frontmatter(block_plus)["description"], "line one line two")
+
+    def test_unified_lock_fsync_bounded_lanes_and_stats_readonly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            ledger = dag.EchoLedger(state_dir)
+
+            with mock.patch.object(dag.os, "fsync", wraps=os.fsync) as mock_fsync:
+                ledger.add_node("L0_EXEMPLAR", {"uri": "https://example.com/1", "content": "one"})
+                self.assertGreaterEqual(mock_fsync.call_count, 2)
+
+            self.assertTrue((state_dir / ".echo.lock").exists())
+            self.assertFalse((state_dir / ".echo_dag.lock").exists())
+
+            # stats CLI uses read-only iteration without deep-copying nodes
+            out = io.StringIO()
+            with (
+                contextlib.redirect_stdout(out),
+                mock.patch.object(dag.copy, "deepcopy", side_effect=AssertionError("unexpected deepcopy")),
+            ):
+                rc = dag.main(["--state-dir", str(state_dir), "stats"])
+            self.assertEqual(rc, 0)
+            stats_doc = json.loads(out.getvalue())
+            self.assertEqual(stats_doc["node_count"], 1)
+            self.assertEqual(stats_doc["layers"]["L0_EXEMPLAR"], 1)
+
+            # load_lanes enforces MAX_EXEMPLAR_BYTES cap
+            huge_lanes = tmp_path / "huge-lanes.json"
+            huge_lanes.write_bytes(b'{"lanes":[]}' + b" " * 64)
+            with mock.patch.object(dag, "MAX_EXEMPLAR_BYTES", 32):
+                with self.assertRaises(dag.EchoDagError) as ctx_big:
+                    dag.load_lanes(huge_lanes)
+            self.assertEqual(ctx_big.exception.code, "FILE_TOO_LARGE")
 
 
 if __name__ == "__main__":

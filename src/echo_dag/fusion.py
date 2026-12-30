@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import functools
 import json
 import math
@@ -16,7 +17,7 @@ import tempfile
 from typing import Any
 import uuid
 
-from . import dag, quarantine, secret_shapes
+from . import dag, quarantine
 
 WORD_RE = re.compile(r"[a-z0-9_./:-]+")
 WS_RE = re.compile(r"\s+")
@@ -24,6 +25,9 @@ MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 UTC_STAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 DEFAULT_SKILL_PREFIX = "echo"
+MAX_BUNDLE_FILE_BYTES = dag.MAX_EXEMPLAR_BYTES
+LANE_WEIGHT_PRECISION = 6
+MIN_LANE_WEIGHT = 10.0 ** (-LANE_WEIGHT_PRECISION)
 
 # Non-interference static patterns: Cap(Skill) ∩ Cap_Acquire = ∅
 ACQUISITION_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -31,13 +35,20 @@ ACQUISITION_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "ECHO_CONTROLLER_SCRIPT",
         re.compile(
             r"\becho_(?:dag|intake|quarantine|fusion)\.py\b"
-            r"|\becho-dag\s+(?:ingest|verify|stats)\b"
-            r"|\becho-quarantine\s+(?:--node|--all-pending)\b"
-            r"|\becho-fusion\s+(?:register-synopsis|select|seal|verify|promote|calibrate)\b"
-            r"|\bpython3?\s+(?:-[A-Za-z]+\s+)*-m\s+echo_dag\.(?:dag|quarantine|fusion)\b"
+            r"|\becho-dag\b[^\n]{0,160}\b(?:ingest|verify|stats)\b"
+            r"|\becho-quarantine\b[^\n]{0,160}(?:--node|--all-pending)\b"
+            r"|\becho-fusion\b[^\n]{0,160}\b(?:register-synopsis|select|seal|verify|promote|calibrate)\b"
+            r"|\bpython3?\b[^\n]{0,120}-m\s+echo_dag(?:\.(?:dag|quarantine|fusion))?\b"
+            r"|\b(?:import\s+echo_dag|from\s+echo_dag(?:\.[a-z_]+)?\s+import)\b"
         ),
     ),
-    ("SKILL_CLI_INSTALLER", re.compile(r"(?i)\b(?:npx|pnpx|bunx)\s+(?:-y\s+)?skills\s+(?:add|install|find|use)\b")),
+    (
+        "SKILL_CLI_INSTALLER",
+        re.compile(
+            r"(?i)\b(?:(?:npx|pnpx|bunx)|(?:pnpm|yarn)\s+dlx|npm\s+exec)\s+"
+            r"(?:-[A-Za-z0-9-]+\s+){0,4}(?:--\s+)?skills\s+(?:add|install|find|use)\b"
+        ),
+    ),
     (
         "PLUGIN_OR_HOST_SKILL_INSTALL",
         re.compile(r"(?i)\b(?:clawhub|claude\s+plugin|codex\s+plugin)\s+(?:install|add)\b|\bskill_manage\b"),
@@ -45,12 +56,51 @@ ACQUISITION_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "SELF_MUTATE_SKILLS_DIR",
         re.compile(
-            r"(?i)(?:mkdir|cp|mv|rm|tee|write|git\s+clone|symlink)\b[^\n]{0,160}"
+            r"(?i)(?:(?:mkdir|cp|mv|rm|tee|write|git\s+clone|symlink)\b[^\n]{0,160}"
             r"(?:\.agents/skills|\.claude/skills|\.codex/skills|\.config/opencode/skills|\.gemini/config/plugins)"
+            r"|\bln\s+(?:-[A-Za-z]+\s+){0,4}-[A-Za-z]*s[A-Za-z]*\b[^\n]{0,160}\bskills\b)"
         ),
     ),
     ("REMOTE_SKILL_FETCH", re.compile(r"(?i)(?:fetch|download|clone|scrape)\s+(?:new\s+|more\s+|external\s+)?skills\b")),
 )
+
+
+def _require_finite_number(
+    val: Any,
+    name: str,
+    *,
+    code: str = "INVALID_SPEC",
+    min_val: float | None = None,
+    max_val: float | None = None,
+    strict_min: bool = False,
+) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise dag.EchoDagError(code, f"Parameter '{name}' must be a finite number (got {type(val).__name__}).")
+    num = float(val)
+    if not math.isfinite(num):
+        raise dag.EchoDagError(code, f"Parameter '{name}' must be finite (got {val!r}).")
+    if min_val is not None:
+        if (num <= min_val) if strict_min else (num < min_val):
+            op = ">" if strict_min else ">="
+            raise dag.EchoDagError(code, f"Parameter '{name}' must be {op} {min_val} (got {num}).")
+    if max_val is not None and num > max_val:
+        raise dag.EchoDagError(code, f"Parameter '{name}' must be <= {max_val} (got {num}).")
+    return num
+
+
+def _validate_basis_weights(basis_weights: dict[str, float]) -> list[tuple[str, float]]:
+    if not isinstance(basis_weights, dict) or not basis_weights:
+        raise dag.EchoDagError("INVALID_SPEC", "Basis weights must be non-empty and strictly positive.")
+    validated: list[tuple[str, float]] = []
+    for cap, raw_w in sorted(basis_weights.items()):
+        w = _require_finite_number(raw_w, f"basis_weights[{cap}]", min_val=0.0, strict_min=True)
+        validated.append((cap, w))
+    return validated
+
+
+def _validate_coverage_value(raw_val: Any, cap: str, *, code: str = "INVALID_COVERAGE") -> float:
+    num = _require_finite_number(raw_val, f"coverage[{cap}]", code=code)
+    return max(0.0, min(1.0, num))
 
 
 def _normalize_ws(text: str) -> str:
@@ -117,13 +167,21 @@ def compute_invariant_recall(synopsis_text: str, source_invariants: list[str]) -
 
 def load_lane_weights(ledger: dag.EchoLedger, *, lanes_path: Path | None = None) -> dict[str, float]:
     lanes = dag.load_lanes(lanes_path)
-    weights = {lid: float(cfg.get("default_weight", 1.0)) for lid, cfg in lanes.items()}
+    weights = {
+        lid: _require_finite_number(cfg.get("default_weight", 1.0), f"lanes[{lid}].default_weight", min_val=0.0, strict_min=True)
+        for lid, cfg in lanes.items()
+    }
     weights_path = ledger.state_dir / "lane-weights.json"
-    if weights_path.is_file():
-        saved = json.loads(weights_path.read_text(encoding="utf-8")).get("weights", {})
+    if weights_path.exists():
+        doc = dag._read_bounded_json_file(weights_path)
+        if not isinstance(doc, dict):
+            raise dag.EchoDagError("INVALID_SPEC", "lane-weights.json root must be a JSON object.")
+        saved = doc.get("weights", {})
+        if not isinstance(saved, dict):
+            raise dag.EchoDagError("INVALID_SPEC", "lane-weights.json 'weights' must be an object.")
         for lid, val in saved.items():
             if lid in weights:
-                weights[lid] = float(val)
+                weights[lid] = _require_finite_number(val, f"lane_weights[{lid}]", min_val=0.0, strict_min=True)
     return weights
 
 
@@ -136,26 +194,32 @@ def score_subset(
     _shingles: dict[str, set[str]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate F(S) = sum_u w_u (1 - prod_{s in S}(1 - c_eff(s, u))) - lam * sum_{a<b} J(s_a, s_b)."""
-    if lam < 0:
-        raise dag.EchoDagError("INVALID_SPEC", "Redundancy penalty lambda must be >= 0.")
-    if not basis_weights or any(float(w) <= 0 for w in basis_weights.values()):
-        raise dag.EchoDagError("INVALID_SPEC", "Basis weights must be non-empty and strictly positive.")
+    lam_val = _require_finite_number(lam, "lam", min_val=0.0)
+    sorted_basis = _validate_basis_weights(basis_weights)
+
+    validated_lw: dict[str, float] | None = None
+    if lane_weights is not None:
+        validated_lw = {
+            lid: max(0.25, min(2.0, _require_finite_number(val, f"lane_weights[{lid}]", min_val=0.0, strict_min=True)))
+            for lid, val in lane_weights.items()
+        }
 
     per_cap: dict[str, float] = {}
     coverage_score = 0.0
-    for cap, weight in sorted(basis_weights.items()):
+    for cap, weight in sorted_basis:
         miss_prob = 1.0
         for cand in subset:
-            raw_cov = max(0.0, min(1.0, float(cand.get("coverage", {}).get(cap, 0.0))))
-            if lane_weights and cand.get("lane_id") in lane_weights:
-                lw = max(0.25, min(2.0, float(lane_weights[cand["lane_id"]])))
+            cov_map = cand.get("coverage", {})
+            raw_cov = _validate_coverage_value(cov_map.get(cap, 0.0), cap)
+            if validated_lw and cand.get("lane_id") in validated_lw:
+                lw = validated_lw[cand["lane_id"]]
                 eff_cov = min(1.0, 1.0 - (1.0 - raw_cov) ** lw)
             else:
                 eff_cov = raw_cov
             miss_prob *= 1.0 - eff_cov
         achieved = 1.0 - miss_prob
         per_cap[cap] = round(achieved, 6)
-        coverage_score += float(weight) * achieved
+        coverage_score += weight * achieved
 
     if _shingles is not None:
         shingle_map = _shingles
@@ -176,11 +240,11 @@ def score_subset(
                 max_j = sim
             pairs.append({"a": ha, "b": hb, "jaccard": round(sim, 6)})
 
-    objective = coverage_score - lam * redundancy_sum
+    objective = coverage_score - lam_val * redundancy_sum
     return {
         "objective_f": round(objective, 6),
         "coverage_term": round(coverage_score, 6),
-        "redundancy_penalty": round(lam * redundancy_sum, 6),
+        "redundancy_penalty": round(lam_val * redundancy_sum, 6),
         "max_pairwise_jaccard": round(max_j, 6),
         "per_capability_coverage": per_cap,
         "pairs": pairs,
@@ -198,49 +262,64 @@ def select_orthogonal_fusion(
     lane_weights: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Greedy marginal-gain submodular selector with hard Jaccard orthogonality ceiling."""
-    if min_k < 1 or max_k < min_k:
+    if type(min_k) is not int or type(max_k) is not int or min_k < 1 or max_k < min_k:
         raise dag.EchoDagError("INVALID_CARDINALITY", f"Invalid cardinality bounds: [{min_k}, {max_k}]")
-    if lam < 0:
-        raise dag.EchoDagError("INVALID_SPEC", "Redundancy penalty lambda must be >= 0.")
-    if not basis_weights or any(float(w) <= 0 for w in basis_weights.values()):
-        raise dag.EchoDagError("INVALID_SPEC", "Basis weights must be non-empty and strictly positive.")
+    lam_val = _require_finite_number(lam, "lam", min_val=0.0)
+    max_j_val = _require_finite_number(max_jaccard, "max_jaccard", min_val=0.0, max_val=1.0)
+    sorted_basis = _validate_basis_weights(basis_weights)
 
-    sorted_basis = [(cap, float(w)) for cap, w in sorted(basis_weights.items())]
+    validated_lw: dict[str, float] | None = None
+    if lane_weights is not None:
+        validated_lw = {
+            lid: max(0.25, min(2.0, _require_finite_number(val, f"lane_weights[{lid}]", min_val=0.0, strict_min=True)))
+            for lid, val in lane_weights.items()
+        }
+
+    # Deduplicate candidates by hash while preserving first-seen deterministic order.
+    unique_candidates: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+    for c in candidates:
+        ch = c["hash"]
+        if ch in seen_hashes:
+            continue
+        seen_hashes.add(ch)
+        unique_candidates.append(c)
+
     n_caps = len(sorted_basis)
     weights_vec = [w for _, w in sorted_basis]
-    caps_vec = [cap for cap, _ in sorted_basis]
+    cap_to_idx = {cap: idx for idx, (cap, _) in enumerate(sorted_basis)}
 
     shingles = {
         c["hash"]: extract_shingles(c.get("synopsis", ""), c.get("invariants", []))
-        for c in candidates
+        for c in unique_candidates
     }
-    cand_miss: dict[str, tuple[float, ...]] = {}
-    for c in candidates:
+    # Precompute sparse non-zero effective coverage entries per candidate: ((cap_idx, eff_cov), ...)
+    cand_sparse: dict[str, tuple[tuple[int, float], ...]] = {}
+    for c in unique_candidates:
         cov_map = c.get("coverage", {})
         lane_id = c.get("lane_id")
-        lw = (
-            max(0.25, min(2.0, float(lane_weights[lane_id])))
-            if (lane_weights and lane_id in lane_weights)
-            else None
-        )
-        miss_factors = []
-        for cap in caps_vec:
-            raw_cov = max(0.0, min(1.0, float(cov_map.get(cap, 0.0))))
-            if lw is not None:
-                eff_cov = min(1.0, 1.0 - (1.0 - raw_cov) ** lw)
-            else:
-                eff_cov = raw_cov
-            miss_factors.append(1.0 - eff_cov)
-        cand_miss[c["hash"]] = tuple(miss_factors)
+        lw = validated_lw[lane_id] if (validated_lw and lane_id in validated_lw) else None
+        sparse_entries: list[tuple[int, float]] = []
+        for cap, idx in cap_to_idx.items():
+            if cap not in cov_map:
+                continue
+            raw_cov = _validate_coverage_value(cov_map[cap], cap)
+            if raw_cov <= 0.0:
+                continue
+            eff_cov = min(1.0, 1.0 - (1.0 - raw_cov) ** lw) if lw is not None else raw_cov
+            if eff_cov > 0.0:
+                sparse_entries.append((idx, eff_cov))
+        cand_sparse[c["hash"]] = tuple(sparse_entries)
 
     selected: list[dict[str, Any]] = []
-    remaining = list(candidates)
+    remaining = list(unique_candidates)
     rejected_clones: list[dict[str, Any]] = []
     trace: list[dict[str, Any]] = []
     current_f = 0.0
+    current_cov_score = 0.0
     miss_probs = [1.0] * n_caps
     selected_red_sum = 0.0
-    cand_red_to_selected: dict[str, float] = {c["hash"]: 0.0 for c in candidates}
+    cand_red_to_selected: dict[str, float] = {c["hash"]: 0.0 for c in unique_candidates}
 
     while len(selected) < max_k and remaining:
         best_cand: dict[str, Any] | None = None
@@ -254,7 +333,7 @@ def select_orthogonal_fusion(
             ch = cand["hash"]
             if last_inc_hash is not None and last_inc_shingles is not None:
                 sim = jaccard_similarity(shingles[ch], last_inc_shingles)
-                if sim > max_jaccard:
+                if sim > max_j_val:
                     rejected_clones.append(
                         {
                             "hash": ch,
@@ -267,11 +346,11 @@ def select_orthogonal_fusion(
                     continue
                 cand_red_to_selected[ch] += sim
             next_remaining.append(cand)
-            cm = cand_miss[ch]
-            cov_score = 0.0
-            for idx in range(n_caps):
-                cov_score += weights_vec[idx] * (1.0 - miss_probs[idx] * cm[idx])
-            trial_f = round(cov_score - lam * (selected_red_sum + cand_red_to_selected[ch]), 6)
+            delta_cov = 0.0
+            for idx, eff_cov in cand_sparse[ch]:
+                delta_cov += weights_vec[idx] * miss_probs[idx] * eff_cov
+            cov_score = current_cov_score + delta_cov
+            trial_f = round(cov_score - lam_val * (selected_red_sum + cand_red_to_selected[ch]), 6)
             gain = trial_f - current_f
             if gain > best_gain or (
                 math.isclose(gain, best_gain)
@@ -289,9 +368,9 @@ def select_orthogonal_fusion(
 
         bh = best_cand["hash"]
         selected.append(best_cand)
-        bm = cand_miss[bh]
-        for idx in range(n_caps):
-            miss_probs[idx] *= bm[idx]
+        for idx, eff_cov in cand_sparse[bh]:
+            miss_probs[idx] *= 1.0 - eff_cov
+        current_cov_score = sum(weights_vec[idx] * (1.0 - miss_probs[idx]) for idx in range(n_caps))
         selected_red_sum += cand_red_to_selected[bh]
         current_f = best_f
         trace.append(
@@ -306,7 +385,7 @@ def select_orthogonal_fusion(
         remaining = [c for c in next_remaining if c["hash"] != bh]
 
     final_metrics = score_subset(
-        selected, basis_weights, lam=lam, lane_weights=lane_weights, _shingles=shingles
+        selected, basis_weights, lam=lam_val, lane_weights=lane_weights, _shingles=shingles
     )
     status = "PASS" if min_k <= len(selected) <= max_k else "INSUFFICIENT_ORTHOGONAL_CANDIDATES"
     return {
@@ -331,7 +410,7 @@ def register_synopsis(
     extra_invariants: list[str] | None = None,
 ) -> dict[str, Any]:
     dag.validate_modality(modality)
-    l1 = ledger.get_node(l1_hash)
+    l1 = ledger._get_node_readonly(l1_hash)
     if l1.get("layer") != "L1_QUARANTINE":
         raise dag.EchoDagError("INVALID_PARENT", "L2 synopsis must reference an L1_QUARANTINE receipt.")
     if l1["payload"].get("predicate_q") != 1:
@@ -339,7 +418,31 @@ def register_synopsis(
             "QUARANTINE_BLOCKED",
             f"Cannot distill node: L1 verdict is {l1['payload'].get('verdict')} (Q=0).",
         )
-    l0 = ledger.get_node(l1["payload"]["exemplar_hash"])
+    l0 = ledger._get_node_readonly(l1["payload"]["exemplar_hash"])
+    if not isinstance(morphism, dict):
+        raise dag.EchoDagError("INCOMPLETE_MORPHISM", "Morphism must be a JSON object.")
+    if not isinstance(coverage, dict):
+        raise dag.EchoDagError("INVALID_COVERAGE", "Coverage must be a JSON object.")
+
+    # Fail-closed L2 screening over title, raw synopsis_text, extra_invariants, and morphism strings.
+    l2_text_parts: list[str] = []
+    quarantine._collect_strings(
+        {
+            "title": title,
+            "synopsis_text": synopsis_text,
+            "extra_invariants": list(extra_invariants or []),
+            "morphism": morphism,
+        },
+        l2_text_parts,
+    )
+    l2_findings = quarantine.scan_untrusted_text("\n".join(l2_text_parts))
+    if l2_findings:
+        rules = ", ".join(sorted({f["rule_id"] for f in l2_findings}))
+        raise dag.EchoDagError(
+            "QUARANTINE_BLOCKED",
+            f"L2 synopsis failed untrusted content screening ({rules}).",
+        )
+
     norm_syn = dag.canonical_text(synopsis_text)
     syn_tokens = WORD_RE.findall(_normalize_ws(norm_syn))
     if len(syn_tokens) < 3:
@@ -365,6 +468,11 @@ def register_synopsis(
         if not morphism.get(req_field):
             raise dag.EchoDagError("INCOMPLETE_MORPHISM", f"Morphism missing required field: {req_field}")
 
+    validated_coverage = {
+        k: round(_validate_coverage_value(v, str(k), code="INVALID_COVERAGE"), 6)
+        for k, v in coverage.items()
+    }
+
     src_words = max(1, len(WORD_RE.findall(l0["payload"].get("content", ""))))
     compression_ratio = round(len(syn_tokens) / src_words, 4)
 
@@ -379,19 +487,18 @@ def register_synopsis(
         "invariant_recall": recall,
         "compression_ratio": compression_ratio,
         "morphism": morphism,
-        "coverage": {k: round(max(0.0, min(1.0, float(v))), 6) for k, v in coverage.items()},
+        "coverage": validated_coverage,
     }
     return ledger.add_node("L2_SYNOPSIS", payload, parents=[l1["hash"]])
 
 
 def _walk_bundle_files_no_symlinks(bundle_dir: Path) -> list[tuple[str, Path]]:
-    """Walk bundle_dir rejecting any symlinked directory or file (C2)."""
-    if bundle_dir.is_symlink():
-        raise dag.EchoDagError("SYMLINK_IN_BUNDLE", f"Bundle root must not be a symlink: {bundle_dir}")
-    if not bundle_dir.is_dir():
+    """Walk bundle_dir rejecting any symlinked directory, ancestor, junction, or file (C2)."""
+    verified = dag.safe_path(bundle_dir)
+    if not verified.is_dir():
         raise dag.EchoDagError("MISSING_BUNDLE", f"Bundle directory not found: {bundle_dir}")
 
-    root = bundle_dir.resolve()
+    root = verified.resolve()
     files: list[tuple[str, Path]] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames.sort()
@@ -399,12 +506,14 @@ def _walk_bundle_files_no_symlinks(bundle_dir: Path) -> list[tuple[str, Path]]:
         cur = Path(dirpath)
         for d in dirnames:
             dp = cur / d
-            if dp.is_symlink():
+            info = dp.lstat()
+            if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & 0x400):
                 rel = dp.relative_to(root).as_posix()
                 raise dag.EchoDagError("SYMLINK_IN_BUNDLE", f"Symlinked directory prohibited in bundle: {rel}")
         for fn in filenames:
             fp = cur / fn
-            if fp.is_symlink():
+            info = fp.lstat()
+            if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & 0x400):
                 rel = fp.relative_to(root).as_posix()
                 raise dag.EchoDagError("SYMLINK_IN_BUNDLE", f"Symlinked file prohibited in bundle: {rel}")
             rel = fp.relative_to(root).as_posix()
@@ -412,21 +521,72 @@ def _walk_bundle_files_no_symlinks(bundle_dir: Path) -> list[tuple[str, Path]]:
     return files
 
 
+def _read_bundle_file_safe(fp: Path, rel: str) -> tuple[bytes, int]:
+    """Open a bundle file once with O_NOFOLLOW|O_NONBLOCK and validate fstat regular/link/size bounds."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(fp, flags)
+        st = os.fstat(fd)
+        if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
+            raise dag.EchoDagError("SYMLINK_IN_BUNDLE", f"Symlink or junction prohibited in bundle: {rel}")
+        if not stat.S_ISREG(st.st_mode):
+            raise dag.EchoDagError("SYMLINK_IN_BUNDLE", f"Non-regular file prohibited in bundle: {rel}")
+        if st.st_nlink != 1:
+            raise dag.EchoDagError("UNSAFE_PATH", f"Hard-linked file prohibited in bundle: {rel}")
+        if st.st_size > MAX_BUNDLE_FILE_BYTES:
+            raise dag.EchoDagError("FILE_TOO_LARGE", f"Bundle file exceeds {MAX_BUNDLE_FILE_BYTES} byte limit: {rel}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(MAX_BUNDLE_FILE_BYTES + 1)
+    except dag.EchoDagError:
+        raise
+    except OSError as exc:
+        raise dag.EchoDagError("SYMLINK_IN_BUNDLE", f"Unsafe or unreadable bundle file {rel}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > MAX_BUNDLE_FILE_BYTES:
+        raise dag.EchoDagError("FILE_TOO_LARGE", f"Bundle file exceeds {MAX_BUNDLE_FILE_BYTES} byte limit: {rel}")
+    return data, st.st_mode
+
+
+def _snapshot_bundle_files(
+    bundle_dir: Path,
+    *,
+    include_provenance: bool = False,
+) -> dict[str, tuple[bytes, int]]:
+    """Single-pass safe read of all bundle files into memory to eliminate TOCTOU and redundant disk walks."""
+    snapshot: dict[str, tuple[bytes, int]] = {}
+    for rel, fp in _walk_bundle_files_no_symlinks(bundle_dir):
+        if not include_provenance and rel == "references/provenance.json":
+            continue
+        snapshot[rel] = _read_bundle_file_safe(fp, rel)
+    return snapshot
+
+
 def _scan_text_violations(rel: str, raw_text: str) -> list[dict[str, str]]:
-    """Scan text for secret shapes, untrusted quarantine injections, and skill-acquisition directives."""
+    """Scan text once (single NFKC/strip pass) for secrets, Unicode tags, injections, and acquisition directives."""
     violations: list[dict[str, str]] = []
+    has_unicode_tags = bool(quarantine.UNICODE_TAG_RE.search(raw_text))
     text = dag.strip_invisible(raw_text)
-    if secret_shapes.TOKEN.search(text):
-        violations.append(
-            {"file": rel, "rule_id": "SECRET_SHAPE_IN_BUNDLE", "summary": "Credential-shaped string in bundle."}
-        )
-    for finding in quarantine.scan_untrusted_text(text):
-        if finding["rule_id"] != "SECRET_SHAPE_DETECTED":
+    for finding in quarantine.scan_cleaned_text(text, has_unicode_tags=has_unicode_tags):
+        if finding["rule_id"] == "SECRET_SHAPE_DETECTED":
+            violations.append(
+                {"file": rel, "rule_id": "SECRET_SHAPE_IN_BUNDLE", "summary": "Credential-shaped string in bundle."}
+            )
+        else:
             violations.append(
                 {"file": rel, "rule_id": finding["rule_id"], "summary": finding["summary"]}
             )
+    shadow = quarantine._fold_shadow_text(text)
     for rule_id, pattern in ACQUISITION_FORBIDDEN_PATTERNS:
-        if pattern.search(text):
+        if pattern.search(text) or (shadow is not None and pattern.search(shadow)):
             violations.append(
                 {
                     "file": rel,
@@ -437,15 +597,25 @@ def _scan_text_violations(rel: str, raw_text: str) -> list[dict[str, str]]:
     return violations
 
 
-def check_non_interference(bundle_dir: Path) -> list[dict[str, str]]:
-    """Enforce Cap(Skill) ∩ Cap_Acquire = ∅, no symlinks, no secrets, and no injection patterns."""
+def _scan_bundle_snapshot(
+    snapshot: dict[str, tuple[bytes, int]],
+    *,
+    skip_provenance: bool = True,
+) -> list[dict[str, str]]:
     violations: list[dict[str, str]] = []
-    for rel, file_path in _walk_bundle_files_no_symlinks(bundle_dir):
-        if rel == "references/provenance.json":
+    for rel in sorted(snapshot):
+        if skip_provenance and rel == "references/provenance.json":
             continue
-        raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+        raw_bytes, _ = snapshot[rel]
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
         violations.extend(_scan_text_violations(rel, raw_text))
     return violations
+
+
+def check_non_interference(bundle_dir: Path) -> list[dict[str, str]]:
+    """Enforce Cap(Skill) ∩ Cap_Acquire = ∅, no symlinks, no secrets, and no injection patterns."""
+    snapshot = _snapshot_bundle_files(bundle_dir, include_provenance=False)
+    return _scan_bundle_snapshot(snapshot, skip_provenance=True)
 
 
 def check_typed_morphisms(
@@ -515,13 +685,21 @@ def check_bundle_hygiene(
     skill_prefix: str = DEFAULT_SKILL_PREFIX,
     max_skill_lines: int = 250,
     max_desc_chars: int = 60,
+    _snapshot: dict[str, tuple[bytes, int]] | None = None,
 ) -> list[str]:
     errors: list[str] = []
-    skill_md = bundle_dir / "SKILL.md"
-    if not skill_md.is_file():
-        return [f"Missing SKILL.md in {bundle_dir}"]
+    verified_dir = dag.safe_path(bundle_dir)
+    if _snapshot is not None:
+        if "SKILL.md" not in _snapshot:
+            return [f"Missing SKILL.md in {bundle_dir}"]
+        raw = _snapshot["SKILL.md"][0].decode("utf-8", errors="replace")
+    else:
+        skill_md = verified_dir / "SKILL.md"
+        if not skill_md.exists():
+            return [f"Missing SKILL.md in {bundle_dir}"]
+        raw_bytes, _ = _read_bundle_file_safe(skill_md, "SKILL.md")
+        raw = raw_bytes.decode("utf-8", errors="replace")
 
-    raw = skill_md.read_text(encoding="utf-8")
     lines = raw.splitlines()
     if len(lines) > max_skill_lines:
         errors.append(f"SKILL.md has {len(lines)} lines (max {max_skill_lines} for progressive disclosure).")
@@ -548,20 +726,29 @@ def check_bundle_hygiene(
         elif len(desc) > max_desc_chars:
             errors.append(f"SKILL.md description is {len(desc)} chars (max {max_desc_chars}).")
 
-    refs_dir = bundle_dir / "references"
+    refs_dir = verified_dir / "references"
     if not refs_dir.is_dir():
         errors.append("Composite skill missing references/ directory for disclosed methodology synopses.")
 
+    resolved_root = verified_dir.resolve()
     for raw_target in MD_LINK_RE.findall(raw):
         target = raw_target.strip().split(" ", 1)[0].strip("<>")
-        if target.startswith(("http://", "https://", "#", "mailto:", "file://")):
+        lower_target = target.lower()
+        scheme_probe = re.sub(r"[\x00-\x20]+", "", lower_target)
+        if scheme_probe.startswith(("file:", "javascript:", "data:", "vbscript:")):
+            errors.append(f"Forbidden link scheme in SKILL.md: {target}")
+            continue
+        if lower_target.startswith(("http://", "https://", "#", "mailto:")):
+            continue
+        if "://" in scheme_probe or target.startswith("//"):
+            errors.append(f"Unsupported URI scheme in SKILL.md: {target}")
             continue
         clean_target = target.split("#", 1)[0]
         if not clean_target:
             continue
-        resolved = (bundle_dir / clean_target).resolve()
+        resolved = (resolved_root / clean_target).resolve()
         try:
-            resolved.relative_to(bundle_dir.resolve())
+            resolved.relative_to(resolved_root)
         except ValueError:
             errors.append(f"Relative link escapes bundle directory: {target}")
             continue
@@ -572,16 +759,15 @@ def check_bundle_hygiene(
 
 
 def _bundle_file_hashes(bundle_dir: Path) -> dict[str, str]:
-    hashes: dict[str, str] = {}
-    for rel, fp in _walk_bundle_files_no_symlinks(bundle_dir):
-        if rel == "references/provenance.json":
-            continue
-        hashes[rel] = dag.hash_file(fp)
-    return hashes
+    snapshot = _snapshot_bundle_files(bundle_dir, include_provenance=False)
+    return {rel: dag.sha256_hex(data) for rel, (data, _) in sorted(snapshot.items())}
 
 
 def _update_review_queue(ledger: dag.EchoLedger) -> Path:
-    composites = ledger.list_nodes("L3_COMPOSITE")
+    composites = sorted(
+        ledger._iter_nodes_readonly("L3_COMPOSITE"),
+        key=lambda n: (dag.LAYER_RANK.get(n.get("layer", ""), 99), n.get("hash", "")),
+    )
     latest_pass_by_mod: dict[str, int] = {}
     for node in composites:
         m = node["payload"]["modality"]
@@ -622,9 +808,9 @@ def _update_review_queue(ledger: dag.EchoLedger) -> Path:
 def _build_lineage_entries(ledger: dag.EchoLedger, l2_hashes: list[str]) -> list[dict[str, Any]]:
     lineage_entries: list[dict[str, Any]] = []
     for h in sorted(l2_hashes):
-        l2 = ledger.get_node(h)
-        l1 = ledger.get_node(l2["payload"]["quarantine_hash"])
-        l0 = ledger.get_node(l2["payload"]["exemplar_hash"])
+        l2 = ledger._get_node_readonly(h)
+        l1 = ledger._get_node_readonly(l2["payload"]["quarantine_hash"])
+        l0 = ledger._get_node_readonly(l2["payload"]["exemplar_hash"])
         lineage_entries.append(
             {
                 "l0_hash": l0["hash"],
@@ -696,7 +882,7 @@ def _expected_provenance(
 def _load_l2_scoring_dicts(ledger: dag.EchoLedger, hashes: list[str]) -> list[dict[str, Any]]:
     out = []
     for h in hashes:
-        l2 = ledger.get_node(h)
+        l2 = ledger._get_node_readonly(h)
         out.append(
             {
                 "hash": l2["hash"],
@@ -726,11 +912,15 @@ def seal_composite(
     lanes_path: Path | None = None,
 ) -> dict[str, Any]:
     dag.validate_modality(modality)
+    lam_val = _require_finite_number(lam, "lam", min_val=0.0)
+    max_j_val = _require_finite_number(max_jaccard, "max_jaccard", min_val=0.0, max_val=1.0)
+    min_df_val = _require_finite_number(min_delta_f, "min_delta_f", min_val=0.0)
+    _validate_basis_weights(basis_weights)
 
     # I6: Resolve all prefixes to full 64-hex hashes BEFORE deduplicating & checking cardinality
     resolved_nodes: dict[str, dict[str, Any]] = {}
     for raw_h in l2_hashes:
-        node = ledger.get_node(raw_h)
+        node = ledger._get_node_readonly(raw_h)
         if node.get("layer") != "L2_SYNOPSIS":
             raise dag.EchoDagError("INVALID_PARENT", f"Node {raw_h} is not an L2_SYNOPSIS.")
         resolved_nodes[node["hash"]] = node
@@ -746,12 +936,17 @@ def seal_composite(
     l2_morphisms: dict[str, dict[str, Any]] = {}
     for h in unique_l2:
         l2 = resolved_nodes[h]
-        if float(l2["payload"].get("invariant_recall", 0.0)) < 1.0:
+        inv_recall = _require_finite_number(
+            l2["payload"].get("invariant_recall", 0.0),
+            "invariant_recall",
+            code="INVARIANT_RECALL_FAILED",
+        )
+        if inv_recall < 1.0:
             raise dag.EchoDagError("INVARIANT_RECALL_FAILED", f"L2 node {h} has R_inv < 1.0.")
-        l1 = ledger.get_node(l2["payload"]["quarantine_hash"])
+        l1 = ledger._get_node_readonly(l2["payload"]["quarantine_hash"])
         if l1["payload"].get("predicate_q") != 1:
             raise dag.EchoDagError("QUARANTINE_BLOCKED", f"Parent L1 for {h} did not pass quarantine (Q=0).")
-        ledger.get_node(l2["payload"]["exemplar_hash"])
+        ledger._get_node_readonly(l2["payload"]["exemplar_hash"])
         l2_morphisms[h] = l2["payload"]["morphism"]
         l2_nodes.append(
             {
@@ -766,34 +961,44 @@ def seal_composite(
     lineage_entries = _build_lineage_entries(ledger, unique_l2)
 
     lane_weights = load_lane_weights(ledger, lanes_path=lanes_path)
-    metrics = score_subset(l2_nodes, basis_weights, lam=lam, lane_weights=lane_weights)
-    if metrics["max_pairwise_jaccard"] > max_jaccard:
+    metrics = score_subset(l2_nodes, basis_weights, lam=lam_val, lane_weights=lane_weights)
+    if metrics["max_pairwise_jaccard"] > max_j_val:
         raise dag.EchoDagError(
             "ORTHOGONALITY_VIOLATION",
-            f"Max pairwise Jaccard {metrics['max_pairwise_jaccard']} exceeds ceiling {max_jaccard}.",
+            f"Max pairwise Jaccard {metrics['max_pairwise_jaccard']} exceeds ceiling {max_j_val}.",
         )
 
     # Normalize stage/attack hash references if prefixes were passed
-    norm_choreo = json.loads(json.dumps(choreography))
+    norm_choreo = copy.deepcopy(choreography)
     for st in norm_choreo.get("stages", []):
         if isinstance(st.get("synopsis_hash"), str) and st["synopsis_hash"] not in resolved_nodes:
             try:
-                st["synopsis_hash"] = ledger.get_node(st["synopsis_hash"])["hash"]
+                st["synopsis_hash"] = ledger._get_node_readonly(st["synopsis_hash"])["hash"]
             except dag.EchoDagError:
                 pass
-    norm_stress = json.loads(json.dumps(stress_test))
+    norm_stress = copy.deepcopy(stress_test)
     for atk in norm_stress.get("attacks", []):
         if isinstance(atk.get("target_synopsis_hash"), str) and atk["target_synopsis_hash"] not in resolved_nodes:
             try:
-                atk["target_synopsis_hash"] = ledger.get_node(atk["target_synopsis_hash"])["hash"]
+                atk["target_synopsis_hash"] = ledger._get_node_readonly(atk["target_synopsis_hash"])["hash"]
             except dag.EchoDagError:
                 pass
+
+    # Single-pass safe read of all bundle files (prevents TOCTOU, FIFO hangs, and triple walks)
+    bundle_snapshot = _snapshot_bundle_files(bundle_dir, include_provenance=False)
 
     errors: list[str] = []
     errors.extend(check_typed_morphisms(norm_choreo, l2_morphisms))
     errors.extend(check_minimax_critique(norm_stress, unique_l2))
-    errors.extend(check_bundle_hygiene(bundle_dir, expected_modality=modality, skill_prefix=skill_prefix))
-    ni_violations = check_non_interference(bundle_dir)
+    errors.extend(
+        check_bundle_hygiene(
+            bundle_dir,
+            expected_modality=modality,
+            skill_prefix=skill_prefix,
+            _snapshot=bundle_snapshot,
+        )
+    )
+    ni_violations = _scan_bundle_snapshot(bundle_snapshot, skip_provenance=True)
     if ni_violations:
         errors.extend([f"{v['file']}: {v['summary']}" for v in ni_violations])
     if errors:
@@ -801,7 +1006,7 @@ def seal_composite(
 
     prior_l3s = [
         n
-        for n in ledger.list_nodes("L3_COMPOSITE")
+        for n in ledger._iter_nodes_readonly("L3_COMPOSITE")
         if n["payload"].get("modality") == modality
     ]
     prior_l3s.sort(key=lambda n: int(n["payload"].get("pass_index", 0)))
@@ -813,17 +1018,17 @@ def seal_composite(
         latest = prior_l3s[-1]
         # I7: Re-evaluate prior L3 constituents under the CURRENT basis_weights & lane_weights for fair ΔF
         prior_l2_dicts = _load_l2_scoring_dicts(ledger, latest["payload"]["l2_hashes"])
-        prev_f = score_subset(prior_l2_dicts, basis_weights, lam=lam, lane_weights=lane_weights)["objective_f"]
+        prev_f = score_subset(prior_l2_dicts, basis_weights, lam=lam_val, lane_weights=lane_weights)["objective_f"]
         delta_f = round(metrics["objective_f"] - prev_f, 6)
-        if delta_f <= min_delta_f:
+        if delta_f <= min_df_val:
             raise dag.EchoDagError(
                 "CONVERGENCE_THRESHOLD_NOT_MET",
-                f"Delta F ({delta_f:.4f}) does not exceed upgrade threshold epsilon ({min_delta_f:.4f}).",
+                f"Delta F ({delta_f:.4f}) does not exceed upgrade threshold epsilon ({min_df_val:.4f}).",
             )
         supersedes_root = latest["hash"]
         pass_index = int(latest["payload"].get("pass_index", 0)) + 1
 
-    file_hashes = _bundle_file_hashes(bundle_dir)
+    file_hashes = {rel: dag.sha256_hex(data) for rel, (data, _) in sorted(bundle_snapshot.items())}
     merkle_root = dag.hash_composite_root(
         modality,
         pass_index,
@@ -866,7 +1071,7 @@ def seal_composite(
         lineage=lineage_entries,
         sealed_at=sealed_at,
     )
-    preview_text = json.dumps(preview_provenance, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    preview_text = dag._json_dumps_strict(preview_provenance, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     prov_violations = _scan_text_violations("references/provenance.json", preview_text)
     if prov_violations:
         raise dag.EchoDagError(
@@ -887,7 +1092,7 @@ def seal_composite(
     }
     dag._atomic_write_text(
         prov_path,
-        json.dumps(provenance, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        dag._json_dumps_strict(provenance, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         private=False,
     )
     queue_path = _update_review_queue(ledger)
@@ -903,27 +1108,30 @@ def seal_composite(
     }
 
 
-def verify_bundle(
+def _verify_bundle_with_snapshot(
     ledger: dag.EchoLedger,
     bundle_dir: Path,
     *,
     expected_l3_hash: str | None = None,
     expected_merkle_root: str | None = None,
     expected_modality: str | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, tuple[bytes, int]]]:
     dag_check = ledger.verify_integrity()
-    if bundle_dir.is_symlink() or not bundle_dir.is_dir():
+    verified_bundle = dag.safe_path(bundle_dir)
+    if not verified_bundle.is_dir():
         raise dag.EchoDagError("MISSING_BUNDLE", f"Bundle directory not found or symlinked: {bundle_dir}")
-    refs_dir = bundle_dir / "references"
-    prov_path = refs_dir / "provenance.json"
-    if refs_dir.is_symlink() or prov_path.is_symlink() or not prov_path.is_file():
+
+    # Single-pass O_NOFOLLOW|O_NONBLOCK + fstat read of every file in bundle_dir.
+    snapshot = _snapshot_bundle_files(verified_bundle, include_provenance=True)
+    prov_entry = snapshot.get("references/provenance.json")
+    if prov_entry is None:
         raise dag.EchoDagError("MISSING_PROVENANCE", f"Missing valid provenance.json in {bundle_dir}")
-    raw_prov = prov_path.read_text(encoding="utf-8")
+    raw_prov = prov_entry[0].decode("utf-8", errors="replace")
     prov_violations = _scan_text_violations("references/provenance.json", raw_prov)
     if prov_violations:
         raise dag.EchoDagError("NON_INTERFERENCE_VIOLATION", str(prov_violations))
     try:
-        prov = json.loads(raw_prov)
+        prov = json.loads(raw_prov, parse_constant=dag._reject_json_constant)
     except json.JSONDecodeError as exc:
         raise dag.EchoDagError("PROVENANCE_MISMATCH", f"Invalid JSON in provenance.json: {exc}") from exc
     if not isinstance(prov, dict):
@@ -944,13 +1152,17 @@ def verify_bundle(
     l3_ref = prov.get("l3_node_hash")
     if not isinstance(l3_ref, str) or not l3_ref:
         raise dag.EchoDagError("INVALID_L3_REF", "provenance.json missing valid l3_node_hash.")
-    l3 = ledger.get_node(l3_ref)
+    l3 = ledger._get_node_readonly(l3_ref)
     if l3.get("layer") != "L3_COMPOSITE":
         raise dag.EchoDagError("INVALID_L3_REF", "provenance.json does not point to an L3_COMPOSITE node.")
 
     p = l3["payload"]
     expected_files = p["bundle_file_hashes"]
-    actual_files = _bundle_file_hashes(bundle_dir)
+    actual_files = {
+        rel: dag.sha256_hex(data)
+        for rel, (data, _) in sorted(snapshot.items())
+        if rel != "references/provenance.json"
+    }
     if expected_files != actual_files:
         raise dag.EchoDagError(
             "BUNDLE_TAMPERED_OR_DRIFTED",
@@ -988,11 +1200,11 @@ def verify_bundle(
             "Bundle provenance.json schema or lineage does not match sealed L3 node.",
         )
 
-    ni_violations = check_non_interference(bundle_dir)
+    ni_violations = _scan_bundle_snapshot(snapshot, skip_provenance=True)
     if ni_violations:
         raise dag.EchoDagError("NON_INTERFERENCE_VIOLATION", str(ni_violations))
 
-    return {
+    result = {
         "status": "PASS",
         "dag": dag_check,
         "modality": prov["modality"],
@@ -1002,6 +1214,26 @@ def verify_bundle(
         "files_verified": len(actual_files),
         "sealed_at": sealed_at,
     }
+    return result, snapshot
+
+
+def verify_bundle(
+    ledger: dag.EchoLedger,
+    bundle_dir: Path,
+    *,
+    expected_l3_hash: str | None = None,
+    expected_merkle_root: str | None = None,
+    expected_modality: str | None = None,
+) -> dict[str, Any]:
+    dag.safe_path(bundle_dir)
+    result, _ = _verify_bundle_with_snapshot(
+        ledger,
+        bundle_dir,
+        expected_l3_hash=expected_l3_hash,
+        expected_merkle_root=expected_merkle_root,
+        expected_modality=expected_modality,
+    )
+    return result
 
 
 def _copy_verified_bundle_to_staging(
@@ -1011,36 +1243,39 @@ def _copy_verified_bundle_to_staging(
     staging_dir: Path,
     *,
     sealed_at: str,
+    verified_snapshot: dict[str, tuple[bytes, int]] | None = None,
 ) -> None:
     expected_files: dict[str, str] = l3["payload"]["bundle_file_hashes"]
-    actual_walk = dict(_walk_bundle_files_no_symlinks(staged_dir))
-    if {k for k in actual_walk if k != "references/provenance.json"} != set(expected_files):
+    snapshot = (
+        verified_snapshot
+        if verified_snapshot is not None
+        else _snapshot_bundle_files(staged_dir, include_provenance=False)
+    )
+    actual_non_prov = {k for k in snapshot if k != "references/provenance.json"}
+    if actual_non_prov != set(expected_files):
         raise dag.EchoDagError(
             "BUNDLE_TAMPERED_OR_DRIFTED",
             "Staged bundle files changed before promotion copy.",
         )
+    staging_root = staging_dir.resolve()
     for rel in sorted(expected_files):
-        src_fp = actual_walk[rel]
-        info = src_fp.lstat()
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-            raise dag.EchoDagError("SYMLINK_IN_BUNDLE", f"Non-regular file prohibited in bundle: {rel}")
-        data = src_fp.read_bytes()
+        data, mode = snapshot[rel]
         if dag.sha256_hex(data) != expected_files[rel]:
             raise dag.EchoDagError("BUNDLE_TAMPERED_OR_DRIFTED", f"Bundle file changed during promotion: {rel}")
-        dst_fp = (staging_dir / rel).resolve()
-        if not dst_fp.is_relative_to(staging_dir.resolve()):
+        dst_fp = (staging_root / rel).resolve()
+        if not dst_fp.is_relative_to(staging_root):
             raise dag.EchoDagError("PATH_ESCAPE", f"Bundle path escapes staging directory: {rel}")
         dst_fp.parent.mkdir(parents=True, exist_ok=True)
         dst_fp.write_bytes(data)
         if os.name == "posix":
-            os.chmod(dst_fp, stat.S_IMODE(info.st_mode) & 0o755)
+            os.chmod(dst_fp, stat.S_IMODE(mode) & 0o755)
 
     canonical_prov = _expected_provenance(ledger, l3, sealed_at=sealed_at)
-    prov_text = json.dumps(canonical_prov, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    prov_text = dag._json_dumps_strict(canonical_prov, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     prov_hits = _scan_text_violations("references/provenance.json", prov_text)
     if prov_hits:
         raise dag.EchoDagError("NON_INTERFERENCE_VIOLATION", str(prov_hits))
-    prov_dst = staging_dir / "references" / "provenance.json"
+    prov_dst = staging_root / "references" / "provenance.json"
     prov_dst.parent.mkdir(parents=True, exist_ok=True)
     prov_dst.write_text(prov_text, encoding="utf-8")
 
@@ -1068,7 +1303,7 @@ def promote_bundle(
         )
     mod_l3s = [
         n
-        for n in ledger.list_nodes("L3_COMPOSITE")
+        for n in ledger._iter_nodes_readonly("L3_COMPOSITE")
         if n["payload"].get("modality") == modality
     ]
     if not mod_l3s:
@@ -1091,8 +1326,8 @@ def promote_bundle(
             f"Pass {l3['payload']['pass_index']} is superseded by pass {latest_pass}; approve the active root instead.",
         )
 
-    staged_dir = Path(l3["payload"]["bundle_dir"])
-    verify_result = verify_bundle(
+    staged_dir = dag.safe_path(Path(l3["payload"]["bundle_dir"]))
+    verify_result, verified_snapshot = _verify_bundle_with_snapshot(
         ledger,
         staged_dir,
         expected_l3_hash=l3["hash"],
@@ -1123,6 +1358,7 @@ def promote_bundle(
             staged_dir,
             staging_dir,
             sealed_at=verify_result["sealed_at"],
+            verified_snapshot=verified_snapshot,
         )
         if dest.exists():
             os.replace(dest, backup_dir)
@@ -1157,6 +1393,43 @@ def promote_bundle(
     return {"status": "PROMOTED", **receipt}
 
 
+def _normalize_lane_weights(
+    raw_weights: dict[str, float],
+    *,
+    min_weight: float = MIN_LANE_WEIGHT,
+    precision: int = LANE_WEIGHT_PRECISION,
+) -> dict[str, float]:
+    """Normalize lane weights to mean 1.0 while keeping every persisted rounded weight >= min_weight."""
+    keys = sorted(raw_weights)
+    if not keys:
+        raise dag.EchoDagError("INVALID_SPEC", "Lane weights must be non-empty.")
+    target_total = float(len(keys))
+    fixed: dict[str, float] = {}
+    free: dict[str, float] = {k: float(raw_weights[k]) for k in keys}
+    scaled: dict[str, float] = {}
+
+    while free:
+        rem_total = target_total - len(fixed) * min_weight
+        free_sum = sum(free.values())
+        if not math.isfinite(free_sum) or free_sum <= 0.0:
+            raise dag.EchoDagError("INVALID_SPEC", "Normalized lane weight total is non-finite.")
+        trial = {k: (v / free_sum) * rem_total for k, v in free.items()}
+        if any(not math.isfinite(val) for val in trial.values()):
+            raise dag.EchoDagError("INVALID_SPEC", "Normalized lane weight is non-finite.")
+        newly_floored = [k for k, val in trial.items() if val <= min_weight]
+        if not newly_floored:
+            scaled = trial
+            break
+        for k in newly_floored:
+            fixed[k] = min_weight
+            del free[k]
+
+    return {
+        k: max(min_weight, round(fixed[k] if k in fixed else scaled[k], precision))
+        for k in keys
+    }
+
+
 def calibrate_lane_weight(
     ledger: dag.EchoLedger,
     *,
@@ -1168,26 +1441,35 @@ def calibrate_lane_weight(
     lanes = dag.load_lanes(lanes_path)
     if lane_id not in lanes:
         raise dag.EchoDagError("UNKNOWN_LANE", f"Unknown lane_id: {lane_id}")
-    if not (-1.0 <= reward <= 1.0):
-        raise dag.EchoDagError("INVALID_REWARD", "Reward must lie in [-1.0, 1.0].")
+    reward_val = _require_finite_number(reward, "reward", code="INVALID_REWARD", min_val=-1.0, max_val=1.0)
+    eta_val = _require_finite_number(eta, "eta", code="INVALID_SPEC", min_val=0.0)
+    try:
+        multiplier = math.exp(eta_val * reward_val)
+    except OverflowError as exc:
+        raise dag.EchoDagError("INVALID_SPEC", "Calibration step eta * reward overflowed.") from exc
+    if not math.isfinite(multiplier) or multiplier <= 0.0:
+        raise dag.EchoDagError("INVALID_SPEC", "Calibration multiplier must be finite and positive.")
 
     ledger.ensure_dirs()
     weights = load_lane_weights(ledger, lanes_path=lanes_path)
-    weights[lane_id] = float(weights[lane_id]) * math.exp(eta * reward)
-    total = sum(weights.values())
-    norm_factor = len(weights) / total if total > 0 else 1.0
-    weights = {k: round(v * norm_factor, 6) for k, v in sorted(weights.items())}
+    updated_val = float(weights[lane_id]) * multiplier
+    if not math.isfinite(updated_val):
+        raise dag.EchoDagError("INVALID_SPEC", "Updated lane weight is non-finite.")
+    if updated_val <= 0.0:
+        updated_val = sys.float_info.min
+    weights[lane_id] = updated_val
+    weights = _normalize_lane_weights(weights)
 
     doc = {
         "schema_version": 1,
         "updated_at": dag.utc_now(),
-        "eta": eta,
-        "last_update": {"lane_id": lane_id, "reward": reward},
+        "eta": eta_val,
+        "last_update": {"lane_id": lane_id, "reward": reward_val},
         "weights": weights,
     }
     dag._atomic_write_text(
         ledger.state_dir / "lane-weights.json",
-        json.dumps(doc, indent=2, sort_keys=True) + "\n",
+        dag._json_dumps_strict(doc, indent=2, sort_keys=True) + "\n",
         private=True,
     )
     return doc
@@ -1239,20 +1521,22 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.cmd == "register-synopsis":
-            extra_inv = json.loads(args.invariants_json.read_text(encoding="utf-8")) if args.invariants_json else None
+            extra_inv = dag._read_bounded_json_file(args.invariants_json) if args.invariants_json else None
             out = register_synopsis(
                 ledger,
                 l1_hash=args.l1_hash,
                 modality=args.modality,
                 title=args.title,
-                synopsis_text=args.synopsis_file.read_text(encoding="utf-8"),
-                morphism=json.loads(args.morphism_json.read_text(encoding="utf-8")),
-                coverage=json.loads(args.coverage_json.read_text(encoding="utf-8")),
+                synopsis_text=dag._read_bounded_regular_file(args.synopsis_file),
+                morphism=dag._read_bounded_json_file(args.morphism_json),
+                coverage=dag._read_bounded_json_file(args.coverage_json),
                 extra_invariants=extra_inv,
             )
         elif args.cmd == "select":
             dag.validate_modality(args.modality)
-            spec = json.loads(args.spec.read_text(encoding="utf-8"))
+            spec = dag._read_bounded_json_file(args.spec)
+            if not isinstance(spec, dict):
+                raise dag.EchoDagError("INVALID_SPEC", "--spec must contain a JSON object.")
             l2s = [
                 {
                     "hash": n["hash"],
@@ -1262,31 +1546,36 @@ def main(argv: list[str] | None = None) -> int:
                     "invariants": n["payload"].get("invariants", []),
                     "coverage": n["payload"].get("coverage", {}),
                 }
-                for n in ledger.list_nodes("L2_SYNOPSIS")
+                for n in sorted(
+                    ledger._iter_nodes_readonly("L2_SYNOPSIS"),
+                    key=lambda item: item.get("hash", ""),
+                )
                 if n["payload"].get("modality") == args.modality
             ]
             out = select_orthogonal_fusion(
                 l2s,
                 spec["weights"],
-                min_k=int(spec.get("min_k", 4)),
-                max_k=int(spec.get("max_k", 5)),
-                lam=float(spec.get("lambda", 0.5)),
-                max_jaccard=float(spec.get("max_jaccard", 0.45)),
+                min_k=spec.get("min_k", 4),
+                max_k=spec.get("max_k", 5),
+                lam=spec.get("lambda", 0.5),
+                max_jaccard=spec.get("max_jaccard", 0.45),
                 lane_weights=load_lane_weights(ledger, lanes_path=args.lanes_path),
             )
         elif args.cmd == "seal":
-            spec = json.loads(args.spec.read_text(encoding="utf-8"))
+            spec = dag._read_bounded_json_file(args.spec)
+            if not isinstance(spec, dict):
+                raise dag.EchoDagError("INVALID_SPEC", "--spec must contain a JSON object.")
             out = seal_composite(
                 ledger,
                 modality=args.modality,
                 bundle_dir=args.bundle_dir,
-                choreography=json.loads(args.choreography.read_text(encoding="utf-8")),
-                stress_test=json.loads(args.stress_test.read_text(encoding="utf-8")),
+                choreography=dag._read_bounded_json_file(args.choreography),
+                stress_test=dag._read_bounded_json_file(args.stress_test),
                 l2_hashes=[h.strip() for h in args.synopses.split(",") if h.strip()],
                 basis_weights=spec["weights"],
-                lam=float(spec.get("lambda", 0.5)),
-                max_jaccard=float(spec.get("max_jaccard", 0.45)),
-                min_delta_f=float(spec.get("min_delta_f", 0.02)),
+                lam=spec.get("lambda", 0.5),
+                max_jaccard=spec.get("max_jaccard", 0.45),
+                min_delta_f=spec.get("min_delta_f", 0.02),
                 skill_prefix=args.skill_prefix,
                 lanes_path=args.lanes_path,
             )

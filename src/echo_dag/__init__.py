@@ -30,6 +30,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "validate_modality": ("echo_dag.dag", "validate_modality"),
     "INJECTION_PATTERNS": ("echo_dag.quarantine", "INJECTION_PATTERNS"),
     "quarantine_node": ("echo_dag.quarantine", "quarantine_node"),
+    "scan_cleaned_text": ("echo_dag.quarantine", "scan_cleaned_text"),
     "scan_untrusted_text": ("echo_dag.quarantine", "scan_untrusted_text"),
     "screen_exemplar": ("echo_dag.quarantine", "screen_exemplar"),
     "calibrate_lane_weight": ("echo_dag.fusion", "calibrate_lane_weight"),
