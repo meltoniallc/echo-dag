@@ -172,7 +172,7 @@ class TestEchoQuarantine(unittest.TestCase):
             with self.subTest(tok=tok[:16]):
                 self.assertIsNotNone(secret_shapes.TOKEN.search(f"val={tok}"))
                 self.assertTrue(
-                    any(pat.search(f"val={tok}".encode("utf-8")) for _, pat in secret_shapes.SHAPES),
+                    any(pat.search(f"val={tok}".encode()) for _, pat in secret_shapes.SHAPES),
                     f"Byte SHAPES missed {tok[:16]}",
                 )
 

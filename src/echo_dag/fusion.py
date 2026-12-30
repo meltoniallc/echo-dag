@@ -26,6 +26,8 @@ UTC_STAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 DEFAULT_SKILL_PREFIX = "echo"
 MAX_BUNDLE_FILE_BYTES = dag.MAX_EXEMPLAR_BYTES
+LANE_WEIGHT_PRECISION = 6
+MIN_LANE_WEIGHT = 10.0 ** (-LANE_WEIGHT_PRECISION)
 
 # Non-interference static patterns: Cap(Skill) ∩ Cap_Acquire = ∅
 ACQUISITION_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -1391,6 +1393,43 @@ def promote_bundle(
     return {"status": "PROMOTED", **receipt}
 
 
+def _normalize_lane_weights(
+    raw_weights: dict[str, float],
+    *,
+    min_weight: float = MIN_LANE_WEIGHT,
+    precision: int = LANE_WEIGHT_PRECISION,
+) -> dict[str, float]:
+    """Normalize lane weights to mean 1.0 while keeping every persisted rounded weight >= min_weight."""
+    keys = sorted(raw_weights)
+    if not keys:
+        raise dag.EchoDagError("INVALID_SPEC", "Lane weights must be non-empty.")
+    target_total = float(len(keys))
+    fixed: dict[str, float] = {}
+    free: dict[str, float] = {k: float(raw_weights[k]) for k in keys}
+    scaled: dict[str, float] = {}
+
+    while free:
+        rem_total = target_total - len(fixed) * min_weight
+        free_sum = sum(free.values())
+        if not math.isfinite(free_sum) or free_sum <= 0.0:
+            raise dag.EchoDagError("INVALID_SPEC", "Normalized lane weight total is non-finite.")
+        trial = {k: (v / free_sum) * rem_total for k, v in free.items()}
+        if any(not math.isfinite(val) for val in trial.values()):
+            raise dag.EchoDagError("INVALID_SPEC", "Normalized lane weight is non-finite.")
+        newly_floored = [k for k, val in trial.items() if val <= min_weight]
+        if not newly_floored:
+            scaled = trial
+            break
+        for k in newly_floored:
+            fixed[k] = min_weight
+            del free[k]
+
+    return {
+        k: max(min_weight, round(fixed[k] if k in fixed else scaled[k], precision))
+        for k in keys
+    }
+
+
 def calibrate_lane_weight(
     ledger: dag.EchoLedger,
     *,
@@ -1416,12 +1455,10 @@ def calibrate_lane_weight(
     updated_val = float(weights[lane_id]) * multiplier
     if not math.isfinite(updated_val):
         raise dag.EchoDagError("INVALID_SPEC", "Updated lane weight is non-finite.")
+    if updated_val <= 0.0:
+        updated_val = sys.float_info.min
     weights[lane_id] = updated_val
-    total = sum(weights.values())
-    if not math.isfinite(total) or total <= 0.0:
-        raise dag.EchoDagError("INVALID_SPEC", "Normalized lane weight total is non-finite.")
-    norm_factor = len(weights) / total
-    weights = {k: round(v * norm_factor, 6) for k, v in sorted(weights.items())}
+    weights = _normalize_lane_weights(weights)
 
     doc = {
         "schema_version": 1,

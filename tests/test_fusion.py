@@ -1044,6 +1044,87 @@ class TestEchoFusion(unittest.TestCase):
                 places=6,
             )
 
+    def test_calibrate_lane_weight_preserves_positive_weights_under_extreme_and_repeated_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ledger = dag.EchoLedger(tmp_path / "state")
+            l2s = self._seed_four_orthogonal_l2s(tmp_path, ledger)
+            hashes = [n["hash"] for n in l2s]
+            cands = [
+                {
+                    "hash": n["hash"],
+                    "title": n["payload"]["title"],
+                    "lane_id": n["payload"]["lane_id"],
+                    "synopsis": n["payload"]["synopsis"],
+                    "invariants": n["payload"]["invariants"],
+                    "coverage": n["payload"]["coverage"],
+                }
+                for n in l2s
+            ]
+
+            # Exact extreme negative calibration that previously rounded to 0.0 and broke loader
+            cal_neg = fusion.calibrate_lane_weight(
+                ledger, lane_id="lane-05-registries", reward=-1.0, eta=20.0
+            )
+            self.assertEqual(cal_neg["weights"]["lane-05-registries"], fusion.MIN_LANE_WEIGHT)
+            self.assertTrue(all(v >= fusion.MIN_LANE_WEIGHT for v in cal_neg["weights"].values()))
+            self.assertAlmostEqual(sum(cal_neg["weights"].values()), len(cal_neg["weights"]), places=5)
+
+            # Reloading persisted lane-weights.json succeeds
+            reloaded = fusion.load_lane_weights(ledger)
+            self.assertEqual(reloaded, cal_neg["weights"])
+
+            # Selection with reloaded weights succeeds
+            sel = fusion.select_orthogonal_fusion(
+                cands, BASIS_WEIGHTS, max_jaccard=0.45, lane_weights=reloaded
+            )
+            self.assertEqual(sel["status"], "PASS")
+            self.assertEqual(sel["selected_count"], 4)
+
+            # Sealing (which reloads lane-weights.json internally) succeeds
+            bundle = tmp_path / "staged-after-cal"
+            self._make_valid_bundle(bundle)
+            choreo, stress = self._make_choreography_and_stress(l2s)
+            sealed = fusion.seal_composite(
+                ledger,
+                modality="web-extraction",
+                bundle_dir=bundle,
+                choreography=choreo,
+                stress_test=stress,
+                l2_hashes=hashes,
+                basis_weights=BASIS_WEIGHTS,
+            )
+            self.assertEqual(sealed["status"], "SEALED")
+
+            # Repeated extreme negative updates (including float product underflow) stay valid & positive
+            cal_rep = fusion.calibrate_lane_weight(
+                ledger, lane_id="lane-05-registries", reward=-1.0, eta=20.0
+            )
+            self.assertEqual(cal_rep["weights"]["lane-05-registries"], fusion.MIN_LANE_WEIGHT)
+            cal_underflow = fusion.calibrate_lane_weight(
+                ledger, lane_id="lane-05-registries", reward=-1.0, eta=720.0
+            )
+            self.assertEqual(cal_underflow["weights"]["lane-05-registries"], fusion.MIN_LANE_WEIGHT)
+            self.assertEqual(fusion.load_lane_weights(ledger), cal_underflow["weights"])
+
+            # Extreme positive calibration driving all OTHER lanes to the floor also preserves > 0.0
+            cal_pos = fusion.calibrate_lane_weight(
+                ledger, lane_id="lane-05-registries", reward=1.0, eta=40.0
+            )
+            self.assertTrue(all(v >= fusion.MIN_LANE_WEIGHT for v in cal_pos["weights"].values()))
+            self.assertAlmostEqual(sum(cal_pos["weights"].values()), len(cal_pos["weights"]), places=5)
+            self.assertGreater(cal_pos["weights"]["lane-05-registries"], 1.0)
+            self.assertEqual(fusion.load_lane_weights(ledger), cal_pos["weights"])
+
+            # Loader still rejects manually corrupted 0.0 weight fail-closed
+            weights_path = ledger.state_dir / "lane-weights.json"
+            corrupt = json.loads(weights_path.read_text(encoding="utf-8"))
+            corrupt["weights"]["lane-05-registries"] = 0.0
+            weights_path.write_text(json.dumps(corrupt), encoding="utf-8")
+            with self.assertRaises(dag.EchoDagError) as ctx_zero:
+                fusion.load_lane_weights(ledger)
+            self.assertEqual(ctx_zero.exception.code, "INVALID_SPEC")
+
 
 if __name__ == "__main__":
     unittest.main()
